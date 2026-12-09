@@ -1,0 +1,1004 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+	<title>Cubagem WebXR</title>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+	<style>
+		html, body { margin: 0; height: 100%; overflow: hidden; background: #202028; font-family: sans-serif; }
+		#hud {
+			position: absolute; top: 10px; left: 10px; right: 10px; text-align: center;
+			color: #fff; font-size: 13px; pointer-events: none; text-shadow: 0 0 4px #000;
+		}
+		#status { margin-top: 6px; font-size: 15px; font-weight: bold; }
+	</style>
+	<script type="importmap">
+		{
+			"imports": {
+				"three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+				"three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+			}
+		}
+	</script>
+</head>
+<body>
+	<div id="hud">
+		<div id="help"></div>
+		<div id="status">Aperte R para gerar uma caixa.</div>
+	</div>
+
+	<script type="module">
+
+		import * as THREE from 'three';
+		import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+		import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+		// ------------------------------------------------------------
+		// Configuração (em metros)
+		// ------------------------------------------------------------
+		const CONFIG = {
+			// Container 40 pés High Cube (medidas internas): 12,03 x 2,35 x 2,70 m
+			container: { length: 12.03, width: 2.35, height: 2.70 },
+			apron:     { depth: 3.4, extraWidth: 2 },                             // área de carga em frente à porta
+			platform:  { width: 1.2, depth: 1.0, height: 0.15, fromOpening: 2.5 }, // plataforma (palete) dentro do container
+			viewer:    { distanceFromPlatform: 0.3, eyeHeight: 1.6 },             // operador começa a 30 cm da plataforma
+			boxes:    { min: 0.10, max: 0.50, X: 0.03, Y: 0.01 },                 // lado min/max e limites de volume (m³)
+			generateKeys: [ 'r', 'q', 'e' ]                                       // teclas que geram caixa
+		};
+
+		// Categorias por volume. "rank" maior = caixa maior; uma caixa só pode
+		// ficar sobre outra de rank igual ou maior (azul < verde < vermelha).
+		const CATEGORIES = {
+			red:   { color: 0xe53935, rank: 2, label: 'vermelha' }, // V > X
+			green: { color: 0x43a047, rank: 1, label: 'verde' },    // Y <= V <= X
+			blue:  { color: 0x1e88e5, rank: 0, label: 'azul' }      // V < Y
+		};
+
+		function categoryOf( volume ) {
+
+			if ( volume > CONFIG.boxes.X ) return 'red';
+			if ( volume >= CONFIG.boxes.Y ) return 'green';
+			return 'blue';
+
+		}
+
+		// regra de empilhamento: mesma cor, ou azul sobre verde/vermelha, ou verde sobre vermelha
+		function canStack( upper, lower ) {
+
+			return CATEGORIES[ upper.userData.category ].rank <= CATEGORIES[ lower.userData.category ].rank;
+
+		}
+
+		// ------------------------------------------------------------
+		// HUD
+		// ------------------------------------------------------------
+		document.getElementById( 'help' ).textContent =
+			`WASD/setas: andar (Shift corre)  |  arraste o mouse no vazio: olhar  |  V: vista externa  |  R/Q/E: gerar caixa  |  ` +
+			`clique na caixa para confirmar, arraste até a plataforma  |  VR: analógico esq. anda, dir. gira, gatilho clica/arrasta, grip gera`;
+
+		const statusEl = document.getElementById( 'status' );
+		function setStatus( text ) { statusEl.textContent = text; }
+
+		// ------------------------------------------------------------
+		// Renderer / cena / câmera
+		// ------------------------------------------------------------
+		const renderer = new THREE.WebGLRenderer( { antialias: true } );
+		renderer.setPixelRatio( window.devicePixelRatio );
+		renderer.setSize( window.innerWidth, window.innerHeight );
+		renderer.shadowMap.enabled = true;
+		renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+		renderer.xr.enabled = true;
+		// 'local-floor': y = 0 é o chão e a altura da cabeça vem do headset (ou do emulador)
+		renderer.xr.setReferenceSpaceType( 'local-floor' );
+		document.body.appendChild( renderer.domElement );
+		document.body.appendChild( VRButton.createButton( renderer ) );
+
+		const scene = new THREE.Scene();
+		scene.background = new THREE.Color( 0xa9c7e6 ); // céu
+
+		// "jogador": grupo que carrega a câmera e os controles. Em VR, a pose do headset
+		// é aplicada relativa a este grupo, então movê-lo posiciona o operador.
+		const player = new THREE.Group();
+		scene.add( player );
+
+		const camera = new THREE.PerspectiveCamera( 55, window.innerWidth / window.innerHeight, 0.05, 100 );
+		camera.position.set( 4.5, 3.2, 8.5 ); // vista de pré-visualização (desktop)
+		player.add( camera );
+
+		// O listener do mouse é registrado ANTES do OrbitControls: se o clique pegar numa
+		// caixa, stopImmediatePropagation() impede que a câmera orbite junto com o arraste.
+		renderer.domElement.addEventListener( 'pointerdown', onPointerDown );
+		window.addEventListener( 'pointermove', onPointerMove );
+		window.addEventListener( 'pointerup', onPointerUp );
+		const keys = new Set(); // teclas de movimento pressionadas
+		window.addEventListener( 'keydown', ( e ) => {
+
+			const k = e.key.toLowerCase();
+			keys.add( k );
+			if ( e.repeat ) return;
+			if ( CONFIG.generateKeys.includes( k ) ) generateBox();
+			if ( k === 'v' ) setViewMode( viewMode === 'walk' ? 'overview' : 'walk' );
+
+		} );
+		window.addEventListener( 'keyup', ( e ) => keys.delete( e.key.toLowerCase() ) );
+		window.addEventListener( 'blur', () => keys.clear() );
+		renderer.domElement.style.cursor = 'crosshair'; // cursor em "+"
+
+		const controls = new OrbitControls( camera, renderer.domElement );
+		controls.target.set( 0, 1.0, 0.5 );
+		controls.maxPolarAngle = Math.PI / 2 - 0.02; // não deixa a câmera ir abaixo do chão
+		controls.minDistance = 1;
+		controls.maxDistance = 25;
+		controls.update();
+
+		// ------------------------------------------------------------
+		// Iluminação
+		// ------------------------------------------------------------
+		scene.add( new THREE.HemisphereLight( 0xffffff, 0x555566, 1.0 ) );
+
+		const sun = new THREE.DirectionalLight( 0xffffff, 1.6 );
+		sun.position.set( 4, 9, 5 );
+		sun.castShadow = true;
+		sun.shadow.mapSize.set( 2048, 2048 );
+		Object.assign( sun.shadow.camera, { left: - 6, right: 6, top: 6, bottom: - 6, near: 0.5, far: 30 } );
+		scene.add( sun );
+
+		// ------------------------------------------------------------
+		// Ambiente: container (carga) com abertura voltada para o operador
+		// ------------------------------------------------------------
+		const CONT = CONFIG.container;
+		const HALF_L = CONT.length / 2;
+		const HALF_W = CONT.width / 2;
+		const APRON_DEPTH = CONFIG.apron.depth;
+		const APRON_HALF_W = HALF_W + CONFIG.apron.extraWidth;
+		const PLAT = CONFIG.platform;
+		const PLATFORM_Z = HALF_L - PLAT.fromOpening; // centro da plataforma ao longo do container
+		const START = { x: 0, z: PLATFORM_Z + PLAT.depth / 2 + CONFIG.viewer.distanceFromPlatform }; // posição inicial do operador
+
+		// textura ondulada (chapa corrugada) das paredes
+		function ribTexture( repeat ) {
+
+			const c = document.createElement( 'canvas' );
+			c.width = 64;
+			c.height = 8;
+			const g = c.getContext( '2d' );
+			g.fillStyle = '#d3d7de';
+			g.fillRect( 0, 0, 64, 8 );
+			g.fillStyle = '#aeb4bf';
+			g.fillRect( 0, 0, 32, 8 );
+			const t = new THREE.CanvasTexture( c );
+			t.wrapS = t.wrapT = THREE.RepeatWrapping;
+			t.repeat.set( repeat, 1 );
+			t.colorSpace = THREE.SRGBColorSpace;
+			return t;
+
+		}
+
+		function buildContainer() {
+
+			const group = new THREE.Group();
+			const rib = 0.1; // período da ondulação (m)
+
+			// Casca do container: faces voltadas para DENTRO (BackSide). Vista de fora, as paredes
+			// da frente somem e dá para ver o interior; vista de dentro (VR), todas aparecem.
+			const wall = ( repeat ) => new THREE.MeshStandardMaterial( {
+				map: ribTexture( repeat ), side: THREE.BackSide, roughness: 0.7, metalness: 0.2
+			} );
+			const none = new THREE.MeshBasicMaterial( { visible: false } );
+			// ordem das faces: +x, -x, +y (teto), -y (piso, feito à parte), +z (ABERTURA), -z (fundo)
+			const materials = [
+				wall( CONT.length / rib ), wall( CONT.length / rib ),
+				wall( CONT.width / rib ), none,
+				none, wall( CONT.width / rib )
+			];
+			const shellGeometry = new THREE.BoxGeometry( CONT.width, CONT.height, CONT.length );
+			const shell = new THREE.Mesh( shellGeometry, materials );
+			shell.position.y = CONT.height / 2;
+			shell.receiveShadow = true;
+			group.add( shell );
+
+			// estrutura (arestas) do container
+			const frame = new THREE.LineSegments( new THREE.EdgesGeometry( shellGeometry ), new THREE.LineBasicMaterial( { color: 0x3b4048 } ) );
+			frame.position.y = CONT.height / 2;
+			group.add( frame );
+
+			// piso do container (compensado de madeira)
+			const floor = new THREE.Mesh(
+				new THREE.BoxGeometry( CONT.width, 0.15, CONT.length ),
+				new THREE.MeshStandardMaterial( { color: 0x5b534b, roughness: 0.9 } )
+			);
+			floor.position.y = - 0.075;
+			floor.receiveShadow = true;
+			group.add( floor );
+
+			// área de carga (concreto) em frente à abertura, onde o operador fica
+			const apron = new THREE.Mesh(
+				new THREE.BoxGeometry( APRON_HALF_W * 2, 0.15, APRON_DEPTH ),
+				new THREE.MeshStandardMaterial( { color: 0x9a9ea5, roughness: 0.95 } )
+			);
+			apron.position.set( 0, - 0.075, HALF_L + APRON_DEPTH / 2 );
+			apron.receiveShadow = true;
+			group.add( apron );
+
+			// pátio (asfalto)
+			const ground = new THREE.Mesh(
+				new THREE.PlaneGeometry( 80, 80 ),
+				new THREE.MeshStandardMaterial( { color: 0x4b4f55, roughness: 1 } )
+			);
+			ground.rotation.x = - Math.PI / 2;
+			ground.position.y = - 0.15;
+			ground.receiveShadow = true;
+			group.add( ground );
+
+			return { group, shell, surfaces: [ shell, floor, apron, ground ] };
+
+		}
+
+		const container = buildContainer();
+		scene.add( container.group );
+
+		// plataforma (palete) dentro do container: é nela que as caixas devem ser empilhadas
+		const platform = new THREE.Mesh(
+			new THREE.BoxGeometry( PLAT.width, PLAT.height, PLAT.depth ),
+			new THREE.MeshStandardMaterial( { color: 0xe0b66a, roughness: 0.7 } )
+		);
+		platform.position.set( 0, PLAT.height / 2, PLATFORM_Z );
+		platform.castShadow = true;
+		platform.receiveShadow = true;
+		platform.add( new THREE.LineSegments( new THREE.EdgesGeometry( platform.geometry ), new THREE.LineBasicMaterial( { color: 0x5a3d12 } ) ) );
+		scene.add( platform );
+
+		const aimSurfaces = [ ...container.surfaces, platform ]; // superfícies que a mira (+) pode atingir
+
+		// mantém a caixa dentro da área útil: paredes do container ou limites da área de carga
+		function clampToArea( pos, u ) {
+
+			const enteringContainer = pos.z - u.d / 2 < HALF_L;
+			const maxX = ( enteringContainer ? HALF_W : APRON_HALF_W ) - u.w / 2;
+			pos.x = THREE.MathUtils.clamp( pos.x, - maxX, maxX );
+			pos.z = THREE.MathUtils.clamp( pos.z, - HALF_L + u.d / 2, HALF_L + APRON_DEPTH - u.d / 2 );
+
+		}
+
+		// ------------------------------------------------------------
+		// Geometria auxiliar: caixas alinhadas aos eixos (AABB)
+		// ------------------------------------------------------------
+		function boundsOf( mesh ) {
+
+			const { width, height, depth } = mesh.geometry.parameters;
+			const p = mesh.position;
+			return {
+				minX: p.x - width / 2, maxX: p.x + width / 2,
+				minY: p.y - height / 2, maxY: p.y + height / 2,
+				minZ: p.z - depth / 2, maxZ: p.z + depth / 2
+			};
+
+		}
+
+		function overlapXZ( a, b ) {
+
+			return a.minX < b.maxX - 1e-4 && a.maxX > b.minX + 1e-4 && a.minZ < b.maxZ - 1e-4 && a.maxZ > b.minZ + 1e-4;
+
+		}
+
+		function intersects3D( a, b ) {
+
+			const e = 1e-3;
+			return a.minX < b.maxX - e && a.maxX > b.minX + e &&
+				a.minY < b.maxY - e && a.maxY > b.minY + e &&
+				a.minZ < b.maxZ - e && a.maxZ > b.minZ + e;
+
+		}
+
+		// ------------------------------------------------------------
+		// Caixas
+		// ------------------------------------------------------------
+		let candidate = null;   // caixa gerada, ainda não confirmada
+		const placed = [];      // caixas confirmadas (fazem parte do ambiente)
+
+		const rand = ( min, max ) => Math.round( ( min + Math.random() * ( max - min ) ) * 100 ) / 100; // em cm exatos
+
+		function createBox() {
+
+			const { min, max } = CONFIG.boxes;
+			const w = rand( min, max ), h = rand( min, max ), d = rand( min, max );
+			const volume = w * h * d;
+			const category = categoryOf( volume );
+
+			const geometry = new THREE.BoxGeometry( w, h, d );
+			const mesh = new THREE.Mesh(
+				geometry,
+				new THREE.MeshStandardMaterial( { color: CATEGORIES[ category ].color, roughness: 0.55, metalness: 0.05 } )
+			);
+			mesh.castShadow = true;
+			mesh.receiveShadow = true;
+
+			const edges = new THREE.LineSegments( new THREE.EdgesGeometry( geometry ), new THREE.LineBasicMaterial( { color: 0xffffff } ) );
+			mesh.add( edges );
+
+			// contorno amarelo usado para destacar quando não é possível empilhar
+			const outline = new THREE.LineSegments(
+				new THREE.EdgesGeometry( new THREE.BoxGeometry( w * 1.06, h * 1.06, d * 1.06 ) ),
+				new THREE.LineBasicMaterial( { color: 0xffee00 } )
+			);
+			outline.visible = false;
+			mesh.add( outline );
+
+			mesh.userData = { w, h, d, volume, category, edges, outline };
+			return mesh;
+
+		}
+
+		function disposeBox( mesh ) {
+
+			scene.remove( mesh );
+			mesh.geometry.dispose();
+			mesh.material.dispose();
+			mesh.userData.edges.geometry.dispose();
+			mesh.userData.outline.geometry.dispose();
+
+		}
+
+		// Gerar caixa: ela aparece à frente de quem olha (câmera / headset), sem local fixo.
+		// Se já existe uma caixa não confirmada, ela desaparece e outra aparece.
+		const viewPos = new THREE.Vector3();
+		const viewDir = new THREE.Vector3();
+
+		function generateBox() {
+
+			if ( drag ) return;
+
+			if ( candidate ) {
+
+				disposeBox( candidate );
+				candidate = null;
+
+			}
+
+			candidate = createBox();
+			const u = candidate.userData;
+
+			camera.getWorldPosition( viewPos );
+			camera.getWorldDirection( viewDir );
+			const presenting = renderer.xr.isPresenting;
+
+			// ponto do CHÃO para onde o olhar aponta
+			const spawn = new THREE.Vector3();
+			const maxReach = presenting ? 1.5 : 50; // em VR só vale se o chão estiver perto
+			let onFloor = false;
+			if ( viewDir.y < - 0.05 ) {
+
+				const t = - viewPos.y / viewDir.y;
+				if ( t > 0 && t <= maxReach ) {
+
+					spawn.copy( viewPos ).addScaledVector( viewDir, t );
+					onFloor = true;
+
+				}
+
+			}
+
+			if ( ! onFloor ) {
+
+				// olhando para frente (sem ver o chão): usa o chão à frente, na direção do olhar
+				const ahead = viewDir.clone().setY( 0 );
+				if ( ahead.lengthSq() < 1e-6 ) ahead.set( 0, 0, - 1 );
+				ahead.normalize();
+				spawn.copy( viewPos ).addScaledVector( ahead, presenting ? 0.8 : 2.5 );
+
+			}
+
+			// não nasce em cima da plataforma: se cair nela, empurra para a borda mais próxima
+			const px = PLAT.width / 2 + u.w / 2;
+			const pz = PLAT.depth / 2 + u.d / 2;
+			const dz = spawn.z - PLATFORM_Z;
+			if ( Math.abs( spawn.x ) < px && Math.abs( dz ) < pz ) {
+
+				const pushes = [
+					{ d: px - spawn.x, x: px + 0.02, z: spawn.z },
+					{ d: px + spawn.x, x: - px - 0.02, z: spawn.z },
+					{ d: pz - dz, x: spawn.x, z: PLATFORM_Z + pz + 0.02 },
+					{ d: pz + dz, x: spawn.x, z: PLATFORM_Z - pz - 0.02 }
+				];
+				const best = pushes.reduce( ( m, c ) => ( c.d < m.d ? c : m ) );
+				spawn.x = best.x;
+				spawn.z = best.z;
+
+			}
+
+			clampToArea( spawn, u );
+			candidate.position.set( spawn.x, evaluate( candidate, spawn.x, spawn.z, Infinity ).y, spawn.z ); // apoiada no chão
+			scene.add( candidate );
+
+			const cm = ( v ) => Math.round( v * 100 );
+			setStatus(
+				`Caixa ${CATEGORIES[ u.category ].label}: ${cm( u.w )}x${cm( u.h )}x${cm( u.d )} cm, ` +
+				`V = ${( u.volume * 1000 ).toFixed( 1 )} L. Clique nela para confirmar.`
+			);
+
+		}
+
+		function confirmCandidate() {
+
+			const box = candidate;
+			placed.push( box );
+			box.userData.edges.material.color.set( 0x000000 );
+			box.material.emissiveIntensity = 0;
+			candidate = null;
+
+			// ao confirmar, a caixa passa a fazer parte do ambiente: cai até o apoio abaixo dela (chão ou caixa)
+			const u = box.userData;
+			const ev = evaluate( box, box.position.x, box.position.z, box.position.y - u.h / 2 + 1e-3 );
+			if ( ev.valid ) box.position.y = ev.y;
+
+			setStatus( 'Caixa confirmada! Arraste-a até a plataforma.' );
+
+		}
+
+		function hasBoxOnTop( box ) {
+
+			const b = boundsOf( box );
+			return placed.some( ( o ) => {
+
+				if ( o === box ) return false;
+				const ob = boundsOf( o );
+				return Math.abs( ob.minY - b.maxY ) < 0.01 && overlapXZ( b, ob );
+
+			} );
+
+		}
+
+		// ------------------------------------------------------------
+		// Regras de posicionamento: onde a caixa vai pousar e se é válido
+		// ------------------------------------------------------------
+		// maxBottom: só considera apoios cujo topo está até essa altura (evita "grudar" em
+		// algo acima da caixa). Em VR ela segue a mão; com o mouse vale Infinity.
+		function evaluate( box, x, z, maxBottom ) {
+
+			const { w, h, d } = box.userData;
+			const others = placed.filter( ( b ) => b !== box );
+			const solids = [ platform, ...others ];
+
+			// apoio: o ponto central da caixa precisa estar sobre o topo do apoio
+			let supportTop = 0;
+			let support = null;
+			for ( const m of solids ) {
+
+				const b = boundsOf( m );
+				if ( x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ ) continue;
+				if ( b.maxY > maxBottom + 1e-6 ) continue;
+				if ( b.maxY > supportTop ) {
+
+					supportTop = b.maxY;
+					support = m;
+
+				}
+
+			}
+
+			const y = supportTop + h / 2;
+			const volume = {
+				minX: x - w / 2, maxX: x + w / 2,
+				minY: y - h / 2, maxY: y + h / 2,
+				minZ: z - d / 2, maxZ: z + d / 2
+			};
+
+			// teto do container
+			if ( volume.minZ < HALF_L && volume.maxY > CONT.height ) return { valid: false, y, reason: 'ceiling' };
+
+			for ( const m of solids ) {
+
+				if ( intersects3D( volume, boundsOf( m ) ) ) return { valid: false, y, reason: 'collision' };
+
+			}
+
+			if ( others.includes( support ) && ! canStack( box, support ) ) {
+
+				return { valid: false, y, reason: 'rule', support };
+
+			}
+
+			return { valid: true, y, support };
+
+		}
+
+		// ------------------------------------------------------------
+		// Arrastar (mouse e controles VR compartilham a mesma lógica)
+		// ------------------------------------------------------------
+		const raycaster = new THREE.Raycaster();
+		const pointer = new THREE.Vector2();
+		const HOVER = 0.05;      // altura da caixa flutuando enquanto arrasta com o mouse
+		const VR_TOLERANCE = 0.15;
+
+		let drag = null; // { box, source, startPos, offset, plane|dist, eval }
+
+		const pickables = () => ( candidate ? [ candidate, ...placed ] : placed );
+
+		function press( hit, source ) {
+
+			const box = hit.object;
+
+			if ( box === candidate ) {
+
+				confirmCandidate();
+				return;
+
+			}
+
+			if ( hasBoxOnTop( box ) ) {
+
+				setStatus( 'Essa caixa tem outra por cima. Mova a de cima primeiro.' );
+				return;
+
+			}
+
+			drag = {
+				box, source,
+				startPos: box.position.clone(),
+				offset: box.position.clone().sub( hit.point ),
+				plane: new THREE.Plane( new THREE.Vector3( 0, 1, 0 ), - hit.point.y ), // mouse: arrasta num plano horizontal
+				dist: hit.distance,                                                    // VR: mantém a distância da mão
+				eval: null,
+				lastReason: null
+			};
+
+		}
+
+		function updateDrag( ray ) {
+
+			const { box } = drag;
+			const u = box.userData;
+			const target = new THREE.Vector3();
+
+			if ( drag.source === 'mouse' ) {
+
+				if ( ! ray.intersectPlane( drag.plane, target ) ) return;
+				target.add( drag.offset );
+
+			} else {
+
+				target.copy( ray.origin ).addScaledVector( ray.direction, drag.dist ).add( drag.offset );
+
+			}
+
+			// mantém dentro do ambiente
+			clampToArea( target, u );
+			target.y = Math.max( target.y, u.h / 2 );
+
+			const mouse = drag.source === 'mouse';
+			const ev = evaluate( box, target.x, target.z, mouse ? Infinity : target.y - u.h / 2 + VR_TOLERANCE );
+			drag.eval = ev;
+
+			box.position.set( target.x, mouse ? ev.y + HOVER : target.y, target.z );
+
+			if ( ! ev.valid && ev.reason !== drag.lastReason ) setStatus( reasonText( box, ev ) );
+			if ( ev.valid && drag.lastReason ) setStatus( 'Posição válida. Solte para colocar a caixa.' );
+			drag.lastReason = ev.valid ? null : ev.reason;
+
+		}
+
+		function reasonText( box, ev ) {
+
+			if ( ev.reason === 'rule' ) {
+
+				return `Não é possível empilhar caixa ${CATEGORIES[ box.userData.category ].label} ` +
+					`sobre caixa ${CATEGORIES[ ev.support.userData.category ].label}.`;
+
+			}
+			if ( ev.reason === 'ceiling' ) return 'Não cabe: a altura excede o teto do container.';
+			return 'Posição ocupada: a caixa colide com outro objeto.';
+
+		}
+
+		function endDrag() {
+
+			const { box, startPos, source } = drag;
+			const u = box.userData;
+			const mouse = source === 'mouse';
+			const ev = evaluate( box, box.position.x, box.position.z, mouse ? Infinity : box.position.y - u.h / 2 + VR_TOLERANCE );
+
+			if ( ev.valid ) {
+
+				box.position.y = ev.y;
+				setStatus(
+					ev.support === platform ? 'Caixa colocada na plataforma.' :
+						box.position.z < HALF_L ? 'Caixa colocada no container.' : 'Caixa colocada na área de carga.'
+				);
+
+			} else {
+
+				box.position.copy( startPos ); // posição inválida: volta para onde estava
+				setStatus( reasonText( box, ev ) + ' A caixa voltou ao lugar.' );
+
+			}
+
+			applyHighlight( box, false, 0 );
+			drag = null;
+
+		}
+
+		// destaca a caixa (contorno + pisca) quando a posição é inválida
+		function applyHighlight( box, on, time ) {
+
+			const pulse = 0.5 + 0.5 * Math.sin( time * 12 );
+			box.userData.outline.visible = on;
+			box.material.emissive.set( on ? 0xffffff : box.material.color );
+			box.material.emissiveIntensity = on ? 0.2 + 0.6 * pulse : 0;
+
+		}
+
+		// ------------------------------------------------------------
+		// Mouse
+		// ------------------------------------------------------------
+		function setPointer( e ) {
+
+			const rect = renderer.domElement.getBoundingClientRect();
+			pointer.x = ( ( e.clientX - rect.left ) / rect.width ) * 2 - 1;
+			pointer.y = - ( ( e.clientY - rect.top ) / rect.height ) * 2 + 1;
+			raycaster.setFromCamera( pointer, camera );
+
+		}
+
+		function onPointerDown( e ) {
+
+			if ( e.button !== 0 || renderer.xr.isPresenting || drag ) return;
+
+			setPointer( e );
+			const hits = raycaster.intersectObjects( pickables(), false );
+			if ( ! hits.length ) return; // clicou no vazio: deixa o OrbitControls girar a câmera
+
+			e.stopImmediatePropagation();
+			press( hits[ 0 ], 'mouse' );
+			if ( drag ) renderer.domElement.setPointerCapture( e.pointerId );
+
+		}
+
+		function onPointerMove( e ) {
+
+			if ( ! drag || drag.source !== 'mouse' ) return;
+			setPointer( e );
+			updateDrag( raycaster.ray );
+
+		}
+
+		function onPointerUp() {
+
+			if ( drag && drag.source === 'mouse' ) endDrag();
+
+		}
+
+		// ------------------------------------------------------------
+		// Controles VR
+		// ------------------------------------------------------------
+		function controllerRay( controller ) {
+
+			controller.updateWorldMatrix( true, false );
+			const origin = new THREE.Vector3().setFromMatrixPosition( controller.matrixWorld );
+			const direction = new THREE.Vector3( 0, 0, - 1 ).transformDirection( controller.matrixWorld );
+			raycaster.set( origin, direction );
+			return raycaster.ray;
+
+		}
+
+		function onSelectStart( event ) {
+
+			if ( drag ) return;
+			const controller = event.target;
+			controllerRay( controller );
+			const hits = raycaster.intersectObjects( pickables(), false );
+			if ( hits.length ) press( hits[ 0 ], controller );
+
+		}
+
+		function onSelectEnd( event ) {
+
+			if ( drag && drag.source === event.target ) endDrag();
+
+		}
+
+		const controllers = [];
+
+		// mira em forma de "+" (branca com contorno escuro), sempre voltada para o usuário
+		function makeReticle() {
+
+			const group = new THREE.Group();
+			const dark = new THREE.MeshBasicMaterial( { color: 0x000000, depthTest: false, transparent: true, opacity: 0.7 } );
+			const light = new THREE.MeshBasicMaterial( { color: 0xffffff, depthTest: false } );
+			for ( const [ w, h ] of [ [ 1, 0.16 ], [ 0.16, 1 ] ] ) {
+
+				const back = new THREE.Mesh( new THREE.BoxGeometry( w + 0.1, h + 0.1, 0.01 ), dark );
+				back.renderOrder = 998;
+				const front = new THREE.Mesh( new THREE.BoxGeometry( w, h, 0.01 ), light );
+				front.renderOrder = 999;
+				group.add( back, front );
+
+			}
+			group.visible = false;
+			scene.add( group );
+			return group;
+
+		}
+
+		function updateReticles() {
+
+			for ( const c of controllers ) {
+
+				const reticle = c.userData.reticle;
+				if ( ! renderer.xr.isPresenting || ! c.userData.connected ) {
+
+					reticle.visible = false;
+					continue;
+
+				}
+
+				controllerRay( c );
+				// ignora as faces invisíveis do container (piso da casca e abertura)
+				const hit = raycaster.intersectObjects( [ ...pickables(), ...aimSurfaces ], false )
+					.find( ( h ) => ! ( h.object === container.shell && ( h.face.materialIndex === 3 || h.face.materialIndex === 4 ) ) );
+				if ( ! hit ) {
+
+					reticle.visible = false;
+					continue;
+
+				}
+
+				reticle.visible = true;
+				reticle.position.copy( hit.point );
+				reticle.scale.setScalar( Math.max( 0.03, hit.distance * 0.035 ) );
+				camera.getWorldQuaternion( reticle.quaternion );
+
+			}
+
+		}
+
+		for ( let i = 0; i < 2; i ++ ) {
+
+			const controller = renderer.xr.getController( i );
+			controller.userData.reticle = makeReticle(); // mira "+" no ponto apontado (sem linha)
+			controller.userData.connected = false;
+			controller.addEventListener( 'connected', () => { controller.userData.connected = true; } );
+			controller.addEventListener( 'disconnected', () => { controller.userData.connected = false; } );
+			controllers.push( controller );
+			controller.addEventListener( 'selectstart', onSelectStart );
+			controller.addEventListener( 'selectend', onSelectEnd );
+			controller.addEventListener( 'squeezestart', generateBox ); // grip = gerar caixa
+			player.add( controller ); // filhos do "jogador" para acompanharem sua posição
+
+		}
+
+		// ------------------------------------------------------------
+		// Entrada/saída do modo VR: operador na abertura do container, olhando para dentro
+		// ------------------------------------------------------------
+		const savedView = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() };
+
+		renderer.xr.addEventListener( 'sessionstart', () => {
+
+			savedView.position.copy( camera.position );
+			savedView.quaternion.copy( camera.quaternion );
+			controls.enabled = false;
+
+			// operador dentro do container, a 30 cm da plataforma; o olhar padrão do VR é para -z (em direção a ela)
+			player.position.set( START.x, 0, START.z );
+			player.quaternion.identity();
+
+		} );
+
+		renderer.xr.addEventListener( 'sessionend', () => {
+
+			if ( drag ) endDrag();
+			player.position.set( 0, 0, 0 );
+			player.quaternion.identity();
+			camera.position.copy( savedView.position );
+			camera.quaternion.copy( savedView.quaternion );
+			controls.enabled = true;
+			controls.update();
+
+		} );
+
+		// ------------------------------------------------------------
+		// Andar dentro do container: desktop (WASD) e VR (analógicos)
+		// ------------------------------------------------------------
+		const WALK_RADIUS = 0.22;
+		const UP = new THREE.Vector3( 0, 1, 0 );
+		const fwd = new THREE.Vector3();
+		const right = new THREE.Vector3();
+		const head = new THREE.Vector3();
+		let viewMode = 'walk';
+		let snapLocked = false;
+		let lastTime = 0;
+
+		// pode ficar de pé em (x, z)? Paredes do container, limites da área de carga e plataforma bloqueiam.
+		function walkable( x, z ) {
+
+			const r = WALK_RADIUS;
+			if ( z - r < HALF_L ) {
+
+				if ( Math.abs( x ) > HALF_W - r || z < - HALF_L + r ) return false;
+
+			} else if ( Math.abs( x ) > APRON_HALF_W - r || z > HALF_L + APRON_DEPTH - r ) {
+
+				return false;
+
+			}
+			if ( Math.abs( x ) < PLAT.width / 2 + r && Math.abs( z - PLATFORM_Z ) < PLAT.depth / 2 + r ) return false;
+			return true;
+
+		}
+
+		// aplica o deslocamento; se bater em algo, desliza ao longo do obstáculo
+		function slide( x, z, dx, dz ) {
+
+			if ( walkable( x + dx, z + dz ) ) return { x: x + dx, z: z + dz };
+			if ( walkable( x + dx, z ) ) return { x: x + dx, z };
+			if ( walkable( x, z + dz ) ) return { x, z: z + dz };
+			return { x, z };
+
+		}
+
+		// direções horizontais "frente" e "direita" de onde a câmera olha
+		function planarBasis() {
+
+			camera.getWorldDirection( fwd );
+			fwd.y = 0;
+			if ( fwd.lengthSq() < 1e-6 ) fwd.set( 0, 0, - 1 );
+			fwd.normalize();
+			right.crossVectors( fwd, UP );
+
+		}
+
+		function walkDesktop( dt ) {
+
+			if ( viewMode !== 'walk' ) return;
+			const f = ( keys.has( 'w' ) || keys.has( 'arrowup' ) ? 1 : 0 ) - ( keys.has( 's' ) || keys.has( 'arrowdown' ) ? 1 : 0 );
+			const s = ( keys.has( 'd' ) || keys.has( 'arrowright' ) ? 1 : 0 ) - ( keys.has( 'a' ) || keys.has( 'arrowleft' ) ? 1 : 0 );
+			if ( ! f && ! s ) return;
+
+			planarBasis();
+			let dx = fwd.x * f + right.x * s;
+			let dz = fwd.z * f + right.z * s;
+			const len = Math.hypot( dx, dz );
+			if ( ! len ) return;
+			const speed = ( keys.has( 'shift' ) ? 3.2 : 1.6 ) * dt;
+			dx = dx / len * speed;
+			dz = dz / len * speed;
+
+			const p = camera.position;
+			const m = slide( p.x, p.z, dx, dz );
+			controls.target.x += m.x - p.x; // câmera e alvo andam juntos: só o corpo se move
+			controls.target.z += m.z - p.z;
+			p.x = m.x;
+			p.z = m.z;
+
+		}
+
+		// gira o jogador em torno da própria cabeça (giro por passos, evita enjoo)
+		function snapTurn( angle ) {
+
+			camera.getWorldPosition( head );
+			const q = new THREE.Quaternion().setFromAxisAngle( UP, angle );
+			const offset = player.position.clone().sub( head ).applyQuaternion( q );
+			player.position.copy( head ).add( offset );
+			player.quaternion.premultiply( q );
+
+		}
+
+		function walkXR( dt ) {
+
+			const session = renderer.xr.getSession();
+			if ( ! session ) return;
+
+			for ( const source of session.inputSources ) {
+
+				const gp = source.gamepad;
+				if ( ! gp || gp.axes.length < 4 ) continue;
+				const ax = gp.axes[ 2 ], ay = gp.axes[ 3 ]; // analógico (mapeamento xr-standard)
+
+				if ( source.handedness === 'right' ) {
+
+					if ( Math.abs( ax ) > 0.7 && ! snapLocked ) {
+
+						snapTurn( - Math.sign( ax ) * Math.PI / 6 ); // 30° por toque
+						snapLocked = true;
+
+					} else if ( Math.abs( ax ) < 0.3 ) {
+
+						snapLocked = false;
+
+					}
+
+				} else if ( Math.hypot( ax, ay ) > 0.15 ) {
+
+					camera.getWorldPosition( head );
+					planarBasis();
+					const speed = 1.6 * dt;
+					const dx = ( fwd.x * - ay + right.x * ax ) * speed;
+					const dz = ( fwd.z * - ay + right.z * ax ) * speed;
+					const m = slide( head.x, head.z, dx, dz );
+					player.position.x += m.x - head.x;
+					player.position.z += m.z - head.z;
+
+				}
+
+			}
+
+		}
+
+		// 'walk': primeira pessoa dentro do container (arraste o mouse para olhar). 'overview': vista externa.
+		function setViewMode( mode ) {
+
+			viewMode = mode;
+
+			if ( mode === 'walk' ) {
+
+				controls.enableZoom = false;
+				controls.enablePan = false;
+				controls.rotateSpeed = - 0.35; // negativo: arrastar gira a cabeça, não o mundo
+				controls.minDistance = 0.01;
+				controls.maxDistance = 0.01;
+				controls.minPolarAngle = 0.05 * Math.PI;
+				controls.maxPolarAngle = 0.95 * Math.PI;
+				camera.position.set( START.x, CONFIG.viewer.eyeHeight, START.z );
+				controls.target.set( START.x, CONFIG.viewer.eyeHeight, START.z - 0.01 );
+
+			} else {
+
+				controls.enableZoom = true;
+				controls.enablePan = true;
+				controls.rotateSpeed = 1;
+				controls.minDistance = 1;
+				controls.maxDistance = 40;
+				controls.minPolarAngle = 0;
+				controls.maxPolarAngle = Math.PI / 2 - 0.02;
+				camera.position.set( 8, 5.5, HALF_L + 9 );
+				controls.target.set( 0, 1.0, 2 );
+
+			}
+
+			controls.update();
+
+		}
+
+		setViewMode( 'walk' );
+
+		// ------------------------------------------------------------
+		// Resize e loop (setAnimationLoop funciona com WebXR)
+		// ------------------------------------------------------------
+		window.addEventListener( 'resize', () => {
+
+			camera.aspect = window.innerWidth / window.innerHeight;
+			camera.updateProjectionMatrix();
+			if ( ! renderer.xr.isPresenting ) renderer.setSize( window.innerWidth, window.innerHeight );
+
+		} );
+
+		renderer.setAnimationLoop( ( time ) => {
+
+			const t = time / 1000;
+			const dt = Math.min( 0.1, ( time - lastTime ) / 1000 );
+			lastTime = time;
+
+			if ( renderer.xr.isPresenting ) walkXR( dt ); else walkDesktop( dt );
+
+			// arraste com controle VR: atualiza a cada quadro
+			if ( drag && drag.source !== 'mouse' ) updateDrag( controllerRay( drag.source ) );
+			updateReticles();
+
+			// caixa candidata pulsa suavemente: "clique para confirmar"
+			if ( candidate ) {
+
+				candidate.material.emissive.set( candidate.material.color );
+				candidate.material.emissiveIntensity = 0.15 + 0.25 * ( 0.5 + 0.5 * Math.sin( t * 4 ) );
+
+			}
+
+			// destaque quando não é possível empilhar
+			if ( drag ) applyHighlight( drag.box, !! drag.eval && ! drag.eval.valid, t );
+
+			controls.update();
+			renderer.render( scene, camera );
+
+		} );
+
+	</script>
+</body>
+</html>

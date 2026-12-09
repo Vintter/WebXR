@@ -1,0 +1,422 @@
+<html>
+<body>
+<script type="vertex" id="vsmap">
+    #version 300 es
+    uniform mat4 vpMatrix;
+    uniform mat4 mMatrix;
+    in vec4 position;
+    void main() {
+        gl_Position = vpMatrix*mMatrix*position;
+    }
+</script>
+
+
+<script type="fragment" id="fsmap">
+    #version 300 es
+    precision highp float;
+    out vec4 fragColor;
+    void main() {
+       fragColor= vec4(gl_FragCoord.z,gl_FragCoord.z,gl_FragCoord.z,1.0);
+    }
+</script>
+<script type="vertex" id="vs">
+    #version 300 es
+    in vec4 position;
+    in vec4 color;
+    in vec2 texCoord;
+    in vec4 normal;
+    in vec4 binormal;
+    in vec4 tangent;
+    uniform mat4 vpMatrix;
+    uniform mat4 mMatrix;
+    uniform mat4 lvpMatrix;
+    out vec2 ftexCoord;
+    out vec4 ipNormal;
+    out vec4 ipBinormal;
+    out vec4 ipTangent;
+    out vec4 rotPosition;
+    out vec4 lposition;
+
+    void main() {
+        ipNormal= mMatrix*normal;
+        ipBinormal= mMatrix*binormal;
+        ipTangent= mMatrix*tangent;
+        rotPosition =mMatrix*position;
+        lposition = lvpMatrix*rotPosition;
+        gl_Position = vpMatrix*rotPosition;
+        ftexCoord=texCoord;
+    }
+</script>
+
+
+
+<script type="fragment" id="fs">
+    #version 300 es
+    precision highp float;
+    in vec2 ftexCoord;
+    in vec4 ipNormal;
+    in vec4 ipBinormal;
+    in vec4 ipTangent;
+    in vec4 rotPosition;
+    in vec4 lposition;
+    uniform sampler2D shadowMap;
+    uniform sampler2D textureMap;
+    uniform sampler2D bumpMap;
+    uniform vec4  lightIntensity;
+    uniform vec4  lightPosition;
+    uniform vec4 ambientLight;
+    uniform vec3 camPos;
+    out vec4 fragColor;
+
+    vec2  pcf[4] = vec2[](
+    vec2 (-0.8733 , -0.287344),
+    vec2 (-0.3343 ,  0.456344),
+    vec2 ( 0.5656 , -0.127344),
+    vec2 ( 0.6743 ,  0.734344)
+    );
+
+    const float step= (1.0/1024.0)*4.0;
+    void main() {
+        vec4 bumpNormal = 2.0*texture(bumpMap,ftexCoord) -1.0;
+        vec3 shadowCoord = 0.5*lposition.xyz/lposition.w + 0.5;
+
+        bumpNormal.w=0.0;
+        fragColor= texture(textureMap,ftexCoord)*ambientLight;
+
+        float angle= fract(sin(dot(gl_FragCoord.xy, vec2(10.136672,50.1231))) * 29100.8272) * 6.283185307;
+        mat2 rotM= mat2(cos(angle),-sin(angle), sin(angle), cos(angle));
+        float visibility = 0.0;
+        for (int i=0; i <4 ;i++){
+            vec2 offset = rotM*pcf[i]*step;
+            float depth = texture(shadowMap,shadowCoord.xy + offset).r;
+            if ( shadowCoord.z - 0.005 <= depth ){
+                visibility+= 0.25;
+            }
+        }
+        if (visibility > 0.0){
+            mat4 TBN = mat4(normalize(ipTangent), normalize(ipBinormal), normalize( ipNormal), vec4(0.0,0.0,0.0,1.0) );
+            vec4 trueNormal= TBN *bumpNormal;
+            vec4 lightDir= normalize(rotPosition-lightPosition);
+            vec4 reflectLD= reflect(lightDir,trueNormal);
+            vec4 viewDir = normalize( vec4(camPos,1.0) - rotPosition);
+            float n=5.0;
+            vec4 light = ambientLight + lightIntensity* max(0.0,dot(lightDir,trueNormal)) +
+            pow(max(0.0,dot(reflectLD,viewDir)),n);
+            light.a=1.0;
+            fragColor= light*texture(textureMap,ftexCoord)*visibility;
+        }
+        fragColor.a=1.0;
+    }
+</script>
+
+
+<canvas id="webgl-canvas" width="1024" height="1024"></canvas>
+<script type="text/javascript" src="Common/MV.js"></script>
+<script type="text/javascript" src="Common/initShaders.js"></script>
+<img id="texture0" src="stone01.png" hidden alt="asdas"/>
+<img id="texture1" src="bump01.png" hidden alt="asdas"/>
+<script>
+    let canvas = document.getElementById("webgl-canvas");
+
+
+    let gl = canvas.getContext("webgl2");
+    if (!gl) {
+        console.error("WebGL 2 not available");
+        document.body.innerHTML = "This example requires WebGL 2 which is unavailable on this system."
+    }
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+
+    let sprogram= initShaders(gl,"vsmap","fsmap");
+    let program = initShaders(gl,"vs","fs");
+
+    gl.useProgram(program);
+
+    let  vertex = [
+        vec4(-1,-1,1,1),//0
+        vec4(-1,1,1,1),//1
+        vec4(1,1,1,1),//2
+        vec4(1,-1,1,1),//3
+        vec4(-1,-1,-1,1),
+        vec4(-1,1,-1,1),
+        vec4(1,1,-1,1),
+        vec4(1,-1,-1,1),
+    ]
+
+    let  color = [
+        vec4(1.0,0.0,0.0,1.0),
+        vec4(0.0,1.0,0.0,1.0),
+        vec4(0.0,0.0,1.0,1.0),
+        vec4(1.0,1.0,1.0,1.0),
+        vec4(1.0,1.0,0.0,1.0),
+        vec4(0.0,1.0,1.0,1.0),
+        vec4(1.0,0.0,1.0,1.0),
+        vec4(0.5,0.5,0.5,1.0),
+    ]
+
+
+
+    let texCoord = [
+        vec2(-1,-1),
+        vec2(-1,1),
+        vec2(1,1),
+        vec2(1,-1),
+    ]
+
+    let positionArray=[];
+    let colorArray=[];
+    let textCoordArray=[];
+    let normalArray=[];
+    let binormalArray=[];
+    let tangentArray=[];
+    function  quad(a,b,c,d) {
+        let tangent=normalize(subtract(vertex[b],vertex[a]), true);
+        tangent[3]=0;
+        let binormal=normalize(subtract(vertex[c],vertex[b]),true);
+        binormal[3]=0;
+        let normal = cross(tangent,binormal);
+        normalArray.push(normal);
+        normalArray.push(normal);
+        normalArray.push(normal);
+        binormalArray.push(binormal);
+        binormalArray.push(binormal);
+        binormalArray.push(binormal);
+        tangentArray.push(tangent);
+        tangentArray.push(tangent);
+        tangentArray.push(tangent);
+        positionArray.push(vertex[a]);
+        positionArray.push(vertex[b]);
+        positionArray.push(vertex[c]);
+        colorArray.push(color[a]);
+        colorArray.push(color[b]);
+        colorArray.push(color[c]);
+        textCoordArray.push(texCoord[0]);
+        textCoordArray.push(texCoord[1]);
+        textCoordArray.push(texCoord[2]);
+
+        normalArray.push(normal);
+        normalArray.push(normal);
+        normalArray.push(normal);
+        binormalArray.push(binormal);
+        binormalArray.push(binormal);
+        binormalArray.push(binormal);
+        tangentArray.push(tangent);
+        tangentArray.push(tangent);
+        tangentArray.push(tangent);
+        positionArray.push(vertex[a]);
+        positionArray.push(vertex[c]);
+        positionArray.push(vertex[d]);
+        colorArray.push(color[a]);
+        colorArray.push(color[c]);
+        colorArray.push(color[d]);
+        textCoordArray.push(texCoord[0]);
+        textCoordArray.push(texCoord[2]);
+        textCoordArray.push(texCoord[3]);
+    }
+
+    quad (0,1,2,3);
+    quad (3,2,6,7);
+    quad (7,6,5,4);
+    quad (4,5,1,0);
+    quad (1,5,6,2);
+    quad (4,0,3,7);
+
+    //Triangulo 1
+
+    positionArray.push (vec4(0.0,1.0,2.0,1.0));
+    positionArray.push (vec4(0.25,0.5,2.0,1.0));
+    positionArray.push (vec4(-0.25,0.5,2.0,1.0));
+    textCoordArray.push(texCoord[0]);
+    textCoordArray.push(texCoord[1]);
+    textCoordArray.push(texCoord[2]);
+    normalArray.push(vec3(0.0,0.0,1.0));
+    normalArray.push(vec3(0.0,0.0,1.0));
+    normalArray.push(vec3(0.0,0.0,1.0));
+    binormalArray.push(vec3(0.0,1.0,0.0));
+    binormalArray.push(vec3(0.0,1.0,0.0));
+    binormalArray.push(vec3(0.0,1.0,0.0));
+    tangentArray.push(vec3(1.0,0.0,0.0));
+    tangentArray.push(vec3(1.0,0.0,0.0));
+    tangentArray.push(vec3(1.0,0.0,0.0));
+
+    //Triangulo 2
+    let p1=vec4(-5,-2.0,-5.0,1.0);
+    let p2=vec4(5,-2.0,-5.0,1.0);
+    let p3 = vec4(0,-2.0,5.0,1.0);
+    let tangent=normalize(subtract(p2,p1), true);
+    tangent[3]=0;
+    let binormal=normalize(subtract(p3,p2),true);
+    binormal[3]=0;
+    let normal = cross(tangent,binormal);
+    positionArray.push (p1);
+    positionArray.push (p2);
+    positionArray.push (p3);
+    textCoordArray.push(texCoord[0]);
+    textCoordArray.push(texCoord[1]);
+    textCoordArray.push(texCoord[2]);
+    normalArray.push(normal);
+    normalArray.push(normal);
+    normalArray.push(normal);
+    binormalArray.push(binormal);
+    binormalArray.push(binormal);
+    binormalArray.push(binormal);
+    tangentArray.push(tangent);
+    tangentArray.push(tangent);
+    tangentArray.push(tangent);
+
+
+    let positionBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER,positionBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,flatten(positionArray),gl.STATIC_DRAW);
+    let positionLoc= gl.getAttribLocation(program,"position");
+    gl.vertexAttribPointer(positionLoc,4,gl.FLOAT,false,0,0);
+    gl.enableVertexAttribArray(positionLoc);
+
+    let normalBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER,normalBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,flatten(normalArray),gl.STATIC_DRAW);
+    let normalLoc= gl.getAttribLocation(program,"normal");
+    gl.vertexAttribPointer(normalLoc,4,gl.FLOAT,false,0,0);
+    gl.enableVertexAttribArray(normalLoc);
+
+    let binormalBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER,binormalBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,flatten(binormalArray),gl.STATIC_DRAW);
+    let binormalLoc= gl.getAttribLocation(program,"binormal");
+    gl.vertexAttribPointer(binormalLoc,4,gl.FLOAT,false,0,0);
+    gl.enableVertexAttribArray(binormalLoc);
+
+    let tangentBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER,tangentBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,flatten(tangentArray),gl.STATIC_DRAW);
+    let tangentLoc= gl.getAttribLocation(program,"tangent");
+    gl.vertexAttribPointer(tangentLoc,4,gl.FLOAT,false,0,0);
+    gl.enableVertexAttribArray(tangentLoc);
+
+    let texCoordBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER,texCoordBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,flatten(textCoordArray),gl.STATIC_DRAW);
+    let texCoordLoc= gl.getAttribLocation(program,"texCoord");
+    gl.vertexAttribPointer(texCoordLoc,2,gl.FLOAT,false,0,0);
+    gl.enableVertexAttribArray(texCoordLoc);
+
+
+
+    let shadowmap = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D,shadowmap);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1024,1024,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);         //espelhamento
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.uniform1i(gl.getUniformLocation(program,"shadowMap"),0);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); //sem MipMap em shadowMap
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+
+    let image = document.getElementById("texture0");
+    let texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D,texture);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,image);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);         //espelhamento
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.uniform1i(gl.getUniformLocation(program,"textureMap"),1) //substituir 0 por 1,2,3... quando estiver com mais de uma textura
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); //Trilinearx'x'zz
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const ext =
+        gl.getExtension("EXT_texture_filter_anisotropic") ||
+        gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ||
+        gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+    if (ext) {
+        const max = gl.getParameter(ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+        gl.texParameterf(gl.TEXTURE_2D, ext.TEXTURE_MAX_ANISOTROPY_EXT, max);
+    }
+    let image1 = document.getElementById("texture1");
+    let texture1 = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D,texture1);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,image1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);         //espelhamento
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.uniform1i(gl.getUniformLocation(program,"bumpMap"),2) //substituir 0 por 1,2,3... quando estiver com mais de uma textura
+
+    let framebuffer = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER,framebuffer);
+    framebuffer.width=canvas.width;
+    framebuffer.height=canvas.height;
+
+    let renderbuffer = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER,renderbuffer);
+    gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT16,canvas.width,canvas.height);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,shadowmap,0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,renderbuffer);
+
+    const ambientLight= vec4(0.3,0.3,0.3,1);
+    const lightPosition = vec4(0,3,6,1);
+    const lightIntensity = vec4(1.2,1.2,1.2,1);
+    let lviewMatrix=lookAt(vec3(lightPosition[0],lightPosition[1],lightPosition[2]),
+        vec3(0,-1,0), vec3(0,1,0));
+    let aspect= canvas.width/canvas.height;
+    let lprojectionMatrix = perspective(45,aspect,1,18);
+    let lviewProjection= mult(lprojectionMatrix,lviewMatrix);
+    gl.uniform4fv(gl.getUniformLocation(program,"ambientLight"),ambientLight);
+    gl.uniform4fv(gl.getUniformLocation(program,"lightPosition"),lightPosition);
+    gl.uniform4fv(gl.getUniformLocation(program,"lightIntensity"),lightIntensity);
+
+
+    let eye = vec3(7,1,6.5);
+    gl.uniform3fv(gl.getUniformLocation(program,"camPos"),eye);
+    let viewMatrix= lookAt(eye,vec3(0,0,0), vec3(0,1,0));
+    let projectionMatrix = perspective(45,aspect,1,30);
+    let vpLoc =gl.getUniformLocation(program,"vpMatrix");
+    let vpMatrix = mult(projectionMatrix,viewMatrix);
+    gl.uniformMatrix4fv(vpLoc,false,flatten(vpMatrix));
+    let mLoc =gl.getUniformLocation(program,"mMatrix");
+
+    let i=0;
+    let render = function (){
+        gl.clearColor(1, 1, 1, 1);
+        gl.bindRenderbuffer(gl.RENDERBUFFER,renderbuffer);
+        gl.bindFramebuffer(gl.FRAMEBUFFER,framebuffer);
+        gl.clear( gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT );
+        i= (i+1)%360;
+        let ModelMatrix = mult(rotateZ(i),mult(rotateY(i),rotateX(i)));
+        gl.useProgram(sprogram);
+        gl.uniformMatrix4fv(gl.getUniformLocation(sprogram,"vpMatrix"),false,flatten(lviewProjection));
+        gl.uniformMatrix4fv(gl.getUniformLocation(sprogram,"mMatrix"),false,flatten(ModelMatrix));
+        gl.drawArrays(gl.TRIANGLES,0,36);
+        gl.uniformMatrix4fv(gl.getUniformLocation(sprogram,"mMatrix"),false,flatten(rotateY(0)));
+        gl.drawArrays(gl.TRIANGLES,36,6);
+        gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+        gl.bindRenderbuffer(gl.RENDERBUFFER,null);
+
+        gl.useProgram(program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.uniform1i(gl.getUniformLocation(program,"shadowMap"),0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.uniform1i(gl.getUniformLocation(program,"textureMap"),1);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.uniform1i(gl.getUniformLocation(program,"bumpMap"),2);
+        gl.clearColor(0.5, 0.5, 0.5, 1);
+        gl.clear( gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT );
+
+        gl.uniformMatrix4fv(vpLoc,false,flatten(vpMatrix))
+        gl.uniformMatrix4fv(gl.getUniformLocation(program,"lvpMatrix"),false,flatten(lviewProjection));
+        gl.uniformMatrix4fv(mLoc,false,flatten(ModelMatrix));
+        gl.drawArrays(gl.TRIANGLES,0,36);
+        gl.uniformMatrix4fv(mLoc,false,flatten(rotateY(0)));
+        gl.drawArrays(gl.TRIANGLES,36,6);
+
+        requestAnimationFrame(render);
+    }
+
+    render ();
+
+</script>
+
+</body>
+
+</html>
