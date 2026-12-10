@@ -1,35 +1,39 @@
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-	<title>Cubagem WebXR</title>
+	<title>Cubagem e Picking WebXR</title>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 	<style>
 		html, body { margin: 0; height: 100%; overflow: hidden; background: #202028; font-family: sans-serif; }
+		canvas { touch-action: none; }
+		/* #overlay é a raiz do DOM Overlay: em AR só o que está dentro dele aparece sobre a câmera */
 		#overlay { position: absolute; inset: 0; pointer-events: none; }
 		#hud {
 			position: absolute; top: 10px; left: 10px; right: 10px; text-align: center;
 			color: #fff; font-size: 13px; pointer-events: none; text-shadow: 0 0 4px #000, 0 0 2px #000;
 		}
 		#status { margin-top: 6px; font-size: 15px; font-weight: bold; }
-		#bar {
-			position: absolute; left: 8px; right: 8px; bottom: 12px; display: flex; flex-wrap: wrap;
-			gap: 8px; justify-content: center; pointer-events: none;
+		/* mira "+" no centro da tela: é para onde a câmera aponta */
+		#cross { position: absolute; left: 50%; top: 50%; width: 0; height: 0; pointer-events: none; }
+		#cross::before, #cross::after { content: ''; position: absolute; background: #fff; box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.75); }
+		#cross::before { width: 28px; height: 3px; left: -14px; top: -1.5px; }
+		#cross::after { width: 3px; height: 28px; left: -1.5px; top: -14px; }
+		body.vr #cross { display: none; }
+		/* único botão de ação */
+		#bar { position: absolute; left: 0; right: 0; bottom: 18px; display: flex; justify-content: center; pointer-events: none; }
+		#btn-stack {
+			pointer-events: auto; padding: 16px 34px; font-size: 20px; font-weight: bold; border: 0;
+			border-radius: 14px; background: #ffc107; color: #222; cursor: pointer; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
 		}
-		#bar button, #xr-buttons button {
-			pointer-events: auto; padding: 12px 16px; font-size: 16px; font-weight: bold; border: 0;
-			border-radius: 10px; background: #ffc107; color: #222; cursor: pointer;
-		}
-		#bar button:active, #xr-buttons button:active { background: #e0a800; }
-		.ar-only { display: none; }
-		body.ar .ar-only { display: inline-block; }
+		#btn-stack:active { background: #e0a800; }
 		body.ar #help { display: none; }
-		#xr-buttons {
-			position: absolute; left: 8px; right: 8px; bottom: 72px; display: flex; flex-wrap: wrap;
-			gap: 10px; justify-content: center; color: #fff; font-size: 13px; text-align: center;
-			text-shadow: 0 0 4px #000;
+		/* entrada na sessão WebXR (pequena e discreta: o botão de ação é só o EMPILHAR) */
+		#xr-buttons { position: absolute; right: 8px; bottom: 96px; display: flex; gap: 8px; pointer-events: none; }
+		#xr-buttons button {
+			pointer-events: auto; padding: 7px 12px; font-size: 12px; border: 0; border-radius: 8px;
+			background: rgba(255, 255, 255, 0.85); color: #222; cursor: pointer;
 		}
-		#xr-buttons button { background: #fff; }
 	</style>
 	<script type="importmap">
 		{
@@ -44,36 +48,39 @@
 	<div id="overlay">
 		<div id="hud">
 			<div id="help"></div>
-			<div id="status">Gere uma caixa com o botão abaixo ou com a tecla R.</div>
+			<div id="status"></div>
 		</div>
+		<div id="cross"></div>
 		<div id="bar">
-			<button id="btn-generate">Gerar caixa</button>
-			<button id="btn-reposition" class="ar-only">Reposicionar</button>
-			<button id="btn-scale-down" class="ar-only">Escala -</button>
-			<button id="btn-scale-up" class="ar-only">Escala +</button>
-			<button id="btn-exit" class="ar-only">Sair do AR</button>
+			<button id="btn-stack">EMPILHAR</button>
 		</div>
+		<div id="xr-buttons"></div>
 	</div>
-	<div id="xr-buttons"></div>
 
 	<script type="module">
 
 		import * as THREE from 'three';
 		import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
+		// ------------------------------------------------------------
+		// Configuração (em metros)
+		// ------------------------------------------------------------
 		const CONFIG = {
+			// Container 40 pés High Cube (medidas internas): 12,03 x 2,35 x 2,70 m
 			container: { length: 12.03, width: 2.35, height: 2.70 },
-			apron:     { depth: 3.4, extraWidth: 2 },
-			platform:  { width: 1.2, depth: 1.0, height: 0.15, fromOpening: 2.5 },
-			viewer:    { distanceFromPlatform: 0.3, eyeHeight: 1.6 },
-			boxes:    { min: 0.10, max: 0.50, X: 0.03, Y: 0.01 },
-			generateKeys: [ 'r', 'q', 'e' ]
+			apron:     { depth: 3.4, extraWidth: 2 },                             // área de carga em frente à porta
+			platform:  { width: 1.2, depth: 1.0, height: 0.15, fromOpening: 2.5 }, // palete dentro do container
+			viewer:    { distanceFromPlatform: 0.3, eyeHeight: 1.6 },             // operador começa a 30 cm do palete
+			boxes:    { min: 0.10, max: 0.50, X: 0.03, Y: 0.01 },                 // lado min/max e limites de volume (m³)
+			stackKeys: [ 'r', 'q', 'e', ' ' ]                                     // teclas que empilham
 		};
 
+		// Categorias por volume. "rank" maior = caixa maior; uma caixa só pode
+		// ficar sobre outra de rank igual ou maior (azul < verde < vermelha).
 		const CATEGORIES = {
-			red:   { color: 0xe53935, rank: 2, label: 'vermelha' },
-			green: { color: 0x43a047, rank: 1, label: 'verde' },
-			blue:  { color: 0x1e88e5, rank: 0, label: 'azul' }
+			red:   { color: 0xe53935, rank: 2, label: 'vermelha' }, // V > X
+			green: { color: 0x43a047, rank: 1, label: 'verde' },    // Y <= V <= X
+			blue:  { color: 0x1e88e5, rank: 0, label: 'azul' }      // V < Y
 		};
 
 		function categoryOf( volume ) {
@@ -84,21 +91,30 @@
 
 		}
 
+		// regra de empilhamento: mesma cor, ou azul sobre verde/vermelha, ou verde sobre vermelha
 		function canStack( upper, lower ) {
 
 			return CATEGORIES[ upper.userData.category ].rank <= CATEGORIES[ lower.userData.category ].rank;
 
 		}
 
-		document.getElementById( 'help' ).textContent =
-			`Desktop: WASD/setas andam, arraste o mouse no vazio para olhar, V = vista externa, R/Q/E = gerar caixa  |  ` +
-			`Clique na caixa para confirmar e arraste até a plataforma  |  VR: analógico esq. anda, dir. gira, gatilho clica/arrasta, grip gera  |  ` +
-			`Celular (Android): botão "Iniciar AR"`;
+		const IS_PHONE = /Android|iPhone|iPad/i.test( navigator.userAgent ) && window.matchMedia( '(pointer: coarse)' ).matches;
+
+		// ------------------------------------------------------------
+		// HUD
+		// ------------------------------------------------------------
+		document.getElementById( 'help' ).textContent = IS_PHONE
+			? 'Mexa o celular como se fosse a sua cabeça (incline para baixo até ver o palete). Aponte o + para o palete e toque em EMPILHAR. Segure o dedo na tela para recentralizar.'
+			: 'Mouse: arraste para olhar | WASD/setas: andar | V: vista externa | C: limpar | Aponte o + para o palete e clique (ou R / Q / E / botão) para EMPILHAR.';
 
 		const statusEl = document.getElementById( 'status' );
 		function setStatus( text ) { statusEl.textContent = text; }
+		setStatus( 'Aponte o + para o palete e empilhe uma caixa.' );
 
-		const renderer = new THREE.WebGLRenderer( { antialias: true, alpha: true } )
+		// ------------------------------------------------------------
+		// Renderer / cena / câmera
+		// ------------------------------------------------------------
+		const renderer = new THREE.WebGLRenderer( { antialias: true, alpha: true } ); // alpha: necessário para a câmera aparecer no AR
 		renderer.setPixelRatio( window.devicePixelRatio );
 		renderer.setSize( window.innerWidth, window.innerHeight );
 		renderer.shadowMap.enabled = true;
@@ -109,43 +125,41 @@
 
 		const scene = new THREE.Scene();
 		const SKY = new THREE.Color( 0xa9c7e6 );
-		scene.background = SKY;
+		scene.background = SKY; // céu (em AR é removido para aparecer a câmera)
 
+		// "jogador": grupo que carrega a câmera e os controles. Em VR, a pose do headset
+		// é aplicada relativa a este grupo, então movê-lo posiciona o operador.
 		const player = new THREE.Group();
 		scene.add( player );
 
+		// "mundo": container, palete e caixas. Em AR este grupo é posicionado e reduzido (escala)
+		// sobre a superfície detectada; em desktop/VR fica na origem, escala 1.
 		const world = new THREE.Group();
 		scene.add( world );
 		const worldInverse = new THREE.Matrix4();
 
-		const camera = new THREE.PerspectiveCamera( 55, window.innerWidth / window.innerHeight, 0.05, 100 );
-		camera.position.set( 4.5, 3.2, 8.5 );
+		const camera = new THREE.PerspectiveCamera( 60, window.innerWidth / window.innerHeight, 0.05, 100 );
 		player.add( camera );
 
-		renderer.domElement.addEventListener( 'pointerdown', onPointerDown );
-		window.addEventListener( 'pointermove', onPointerMove );
-		window.addEventListener( 'pointerup', onPointerUp );
 		const keys = new Set();
 		window.addEventListener( 'keydown', ( e ) => {
 
 			const k = e.key.toLowerCase();
 			keys.add( k );
 			if ( e.repeat ) return;
-			if ( CONFIG.generateKeys.includes( k ) ) generateBox();
-			if ( k === 'v' ) setViewMode( viewMode === 'walk' ? 'overview' : 'walk' );
+			if ( CONFIG.stackKeys.includes( k ) ) { e.preventDefault(); stackAtCenter(); }
+			if ( k === 'c' ) clearBoxes();
+			if ( k === 'v' && viewMode !== 'gyro' ) setViewMode( viewMode === 'walk' ? 'overview' : 'walk' );
 
 		} );
 		window.addEventListener( 'keyup', ( e ) => keys.delete( e.key.toLowerCase() ) );
 		window.addEventListener( 'blur', () => keys.clear() );
-		renderer.domElement.style.cursor = 'crosshair';
 
 		const controls = new OrbitControls( camera, renderer.domElement );
-		controls.target.set( 0, 1.0, 0.5 );
-		controls.maxPolarAngle = Math.PI / 2 - 0.02;
-		controls.minDistance = 1;
-		controls.maxDistance = 25;
-		controls.update();
 
+		// ------------------------------------------------------------
+		// Iluminação
+		// ------------------------------------------------------------
 		scene.add( new THREE.HemisphereLight( 0xffffff, 0x555566, 1.0 ) );
 
 		const sun = new THREE.DirectionalLight( 0xffffff, 1.6 );
@@ -155,15 +169,20 @@
 		Object.assign( sun.shadow.camera, { left: - 6, right: 6, top: 6, bottom: - 6, near: 0.5, far: 30 } );
 		scene.add( sun );
 
+		// ------------------------------------------------------------
+		// Ambiente: container (carga) com abertura voltada para o operador
+		// ------------------------------------------------------------
 		const CONT = CONFIG.container;
 		const HALF_L = CONT.length / 2;
 		const HALF_W = CONT.width / 2;
 		const APRON_DEPTH = CONFIG.apron.depth;
 		const APRON_HALF_W = HALF_W + CONFIG.apron.extraWidth;
 		const PLAT = CONFIG.platform;
-		const PLATFORM_Z = HALF_L - PLAT.fromOpening;
-		const START = { x: 0, z: PLATFORM_Z + PLAT.depth / 2 + CONFIG.viewer.distanceFromPlatform };
+		const PLATFORM_Z = HALF_L - PLAT.fromOpening; // centro do palete ao longo do container
+		const START = { x: 0, z: PLATFORM_Z + PLAT.depth / 2 + CONFIG.viewer.distanceFromPlatform }; // posição inicial do operador
+		const EYE = CONFIG.viewer.eyeHeight;
 
+		// textura ondulada (chapa corrugada) das paredes
 		function ribTexture( repeat ) {
 
 			const c = document.createElement( 'canvas' );
@@ -185,12 +204,15 @@
 		function buildContainer() {
 
 			const group = new THREE.Group();
-			const rib = 0.1;
+			const rib = 0.1; // período da ondulação (m)
 
+			// Casca do container: faces voltadas para DENTRO (BackSide). Vista de fora, as paredes
+			// da frente somem e dá para ver o interior; vista de dentro (VR), todas aparecem.
 			const wall = ( repeat ) => new THREE.MeshStandardMaterial( {
 				map: ribTexture( repeat ), side: THREE.BackSide, roughness: 0.7, metalness: 0.2
 			} );
 			const none = new THREE.MeshBasicMaterial( { visible: false } );
+			// ordem das faces: +x, -x, +y (teto), -y (piso, feito à parte), +z (ABERTURA), -z (fundo)
 			const materials = [
 				wall( CONT.length / rib ), wall( CONT.length / rib ),
 				wall( CONT.width / rib ), none,
@@ -202,10 +224,12 @@
 			shell.receiveShadow = true;
 			group.add( shell );
 
+			// estrutura (arestas) do container
 			const frame = new THREE.LineSegments( new THREE.EdgesGeometry( shellGeometry ), new THREE.LineBasicMaterial( { color: 0x3b4048 } ) );
 			frame.position.y = CONT.height / 2;
 			group.add( frame );
 
+			// piso do container (compensado de madeira)
 			const floor = new THREE.Mesh(
 				new THREE.BoxGeometry( CONT.width, 0.15, CONT.length ),
 				new THREE.MeshStandardMaterial( { color: 0x5b534b, roughness: 0.9 } )
@@ -214,6 +238,7 @@
 			floor.receiveShadow = true;
 			group.add( floor );
 
+			// área de carga (concreto) em frente à abertura, onde o operador fica
 			const apron = new THREE.Mesh(
 				new THREE.BoxGeometry( APRON_HALF_W * 2, 0.15, APRON_DEPTH ),
 				new THREE.MeshStandardMaterial( { color: 0x9a9ea5, roughness: 0.95 } )
@@ -222,6 +247,7 @@
 			apron.receiveShadow = true;
 			group.add( apron );
 
+			// pátio (asfalto)
 			const ground = new THREE.Mesh(
 				new THREE.PlaneGeometry( 80, 80 ),
 				new THREE.MeshStandardMaterial( { color: 0x4b4f55, roughness: 1 } )
@@ -235,9 +261,12 @@
 
 		}
 
+
+
 		const container = buildContainer();
 		world.add( container.group );
 
+		// palete (plataforma) dentro do container: é nele que as caixas são empilhadas
 		const platform = new THREE.Mesh(
 			new THREE.BoxGeometry( PLAT.width, PLAT.height, PLAT.depth ),
 			new THREE.MeshStandardMaterial( { color: 0xe0b66a, roughness: 0.7 } )
@@ -248,17 +277,11 @@
 		platform.add( new THREE.LineSegments( new THREE.EdgesGeometry( platform.geometry ), new THREE.LineBasicMaterial( { color: 0x5a3d12 } ) ) );
 		world.add( platform );
 
-		const aimSurfaces = [ ...container.surfaces, platform ];
+		const aimSurfaces = [ ...container.surfaces, platform ]; // superfícies que a mira pode atingir (só para desenhar o "+" em VR)
 
-		function clampToArea( pos, u ) {
-
-			const enteringContainer = pos.z - u.d / 2 < HALF_L;
-			const maxX = ( enteringContainer ? HALF_W : APRON_HALF_W ) - u.w / 2;
-			pos.x = THREE.MathUtils.clamp( pos.x, - maxX, maxX );
-			pos.z = THREE.MathUtils.clamp( pos.z, - HALF_L + u.d / 2, HALF_L + APRON_DEPTH - u.d / 2 );
-
-		}
-
+		// ------------------------------------------------------------
+		// Geometria auxiliar: caixas alinhadas aos eixos (AABB)
+		// ------------------------------------------------------------
 		function boundsOf( mesh ) {
 
 			const { width, height, depth } = mesh.geometry.parameters;
@@ -286,10 +309,13 @@
 
 		}
 
-		let candidate = null;
-		const placed = [];
+		// ------------------------------------------------------------
+		// Caixas
+		// ------------------------------------------------------------
+		const placed = []; // caixas já empilhadas (fazem parte do ambiente)
 
-		const rand = ( min, max ) => Math.round( ( min + Math.random() * ( max - min ) ) * 100 ) / 100;
+		const rand = ( min, max ) => Math.round( ( min + Math.random() * ( max - min ) ) * 100 ) / 100; // em cm exatos
+		const cm = ( v ) => Math.round( v * 100 );
 
 		function createBox() {
 
@@ -306,9 +332,10 @@
 			mesh.castShadow = true;
 			mesh.receiveShadow = true;
 
-			const edges = new THREE.LineSegments( new THREE.EdgesGeometry( geometry ), new THREE.LineBasicMaterial( { color: 0xffffff } ) );
+			const edges = new THREE.LineSegments( new THREE.EdgesGeometry( geometry ), new THREE.LineBasicMaterial( { color: 0x000000 } ) );
 			mesh.add( edges );
 
+			// contorno amarelo usado para destacar quando não é possível empilhar
 			const outline = new THREE.LineSegments(
 				new THREE.EdgesGeometry( new THREE.BoxGeometry( w * 1.06, h * 1.06, d * 1.06 ) ),
 				new THREE.LineBasicMaterial( { color: 0xffee00 } )
@@ -331,125 +358,24 @@
 
 		}
 
-		const viewPos = new THREE.Vector3();
-		const viewDir = new THREE.Vector3();
+		function clearBoxes() {
 
-		function generateBox() {
-
-			if ( drag ) return;
-
-			if ( renderer.xr.isPresenting && xrMode === 'ar' && arPhase !== 'placed' ) {
-
-				setStatus( 'Toque numa superfície para posicionar o container primeiro.' );
-				return;
-
-			}
-
-			if ( candidate ) {
-
-				disposeBox( candidate );
-				candidate = null;
-
-			}
-
-			candidate = createBox();
-			const u = candidate.userData;
-
-			world.updateMatrixWorld( true );
-			camera.getWorldPosition( viewPos );
-			camera.getWorldDirection( viewDir );
-			world.worldToLocal( viewPos );
-			viewDir.transformDirection( worldInverse.copy( world.matrixWorld ).invert() );
-			const presenting = renderer.xr.isPresenting && xrMode === 'vr';
-
-			const spawn = new THREE.Vector3();
-			const maxReach = presenting ? 1.5 : 50;
-			let onFloor = false;
-			if ( viewDir.y < - 0.05 ) {
-
-				const t = - viewPos.y / viewDir.y;
-				if ( t > 0 && t <= maxReach ) {
-
-					spawn.copy( viewPos ).addScaledVector( viewDir, t );
-					onFloor = true;
-
-				}
-
-			}
-
-			if ( ! onFloor ) {
-
-				const ahead = viewDir.clone().setY( 0 );
-				if ( ahead.lengthSq() < 1e-6 ) ahead.set( 0, 0, - 1 );
-				ahead.normalize();
-				spawn.copy( viewPos ).addScaledVector( ahead, presenting ? 0.8 : 2.5 );
-
-			}
-
-			const px = PLAT.width / 2 + u.w / 2;
-			const pz = PLAT.depth / 2 + u.d / 2;
-			const dz = spawn.z - PLATFORM_Z;
-			if ( Math.abs( spawn.x ) < px && Math.abs( dz ) < pz ) {
-
-				const pushes = [
-					{ d: px - spawn.x, x: px + 0.02, z: spawn.z },
-					{ d: px + spawn.x, x: - px - 0.02, z: spawn.z },
-					{ d: pz - dz, x: spawn.x, z: PLATFORM_Z + pz + 0.02 },
-					{ d: pz + dz, x: spawn.x, z: PLATFORM_Z - pz - 0.02 }
-				];
-				const best = pushes.reduce( ( m, c ) => ( c.d < m.d ? c : m ) );
-				spawn.x = best.x;
-				spawn.z = best.z;
-
-			}
-
-			clampToArea( spawn, u );
-			candidate.position.set( spawn.x, evaluate( candidate, spawn.x, spawn.z, Infinity ).y, spawn.z );
-			world.add( candidate );
-
-			const cm = ( v ) => Math.round( v * 100 );
-			setStatus(
-				`Caixa ${CATEGORIES[ u.category ].label}: ${cm( u.w )}x${cm( u.h )}x${cm( u.d )} cm, ` +
-				`V = ${( u.volume * 1000 ).toFixed( 1 )} L. Clique nela para confirmar.`
-			);
+			clearFlash();
+			while ( placed.length ) disposeBox( placed.pop() );
+			setStatus( 'Palete vazio. Aponte o + para ele e empilhe.' );
 
 		}
 
-		function confirmCandidate() {
-
-			const box = candidate;
-			placed.push( box );
-			box.userData.edges.material.color.set( 0x000000 );
-			box.material.emissiveIntensity = 0;
-			candidate = null;
-
-			const u = box.userData;
-			const ev = evaluate( box, box.position.x, box.position.z, box.position.y - u.h / 2 + 1e-3 );
-			if ( ev.valid ) box.position.y = ev.y;
-
-			setStatus( 'Caixa confirmada! Arraste-a até a plataforma.' );
-
-		}
-
-		function hasBoxOnTop( box ) {
-
-			const b = boundsOf( box );
-			return placed.some( ( o ) => {
-
-				if ( o === box ) return false;
-				const ob = boundsOf( o );
-				return Math.abs( ob.minY - b.maxY ) < 0.01 && overlapXZ( b, ob );
-
-			} );
-
-		}
-
+		// ------------------------------------------------------------
+		// Regras de posicionamento: onde a caixa vai pousar e se é válido
+		// ------------------------------------------------------------
+		// maxBottom: só considera apoios cujo topo está até essa altura.
 		function evaluate( box, x, z, maxBottom ) {
 
 			const { w, h, d } = box.userData;
-			const others = placed.filter( ( b ) => b !== box );
-			const solids = [ platform, ...others ];
+			const solids = [ platform, ...placed ];
 
+			// apoio: o ponto central da caixa precisa estar sobre o topo do apoio
 			let supportTop = 0;
 			let support = null;
 			for ( const m of solids ) {
@@ -473,15 +399,16 @@
 				minZ: z - d / 2, maxZ: z + d / 2
 			};
 
-			if ( volume.minZ < HALF_L && volume.maxY > CONT.height ) return { valid: false, y, reason: 'ceiling' };
+			// teto do container
+			if ( volume.minZ < HALF_L && volume.maxY > CONT.height ) return { valid: false, y, reason: 'ceiling', support };
 
 			for ( const m of solids ) {
 
-				if ( intersects3D( volume, boundsOf( m ) ) ) return { valid: false, y, reason: 'collision' };
+				if ( intersects3D( volume, boundsOf( m ) ) ) return { valid: false, y, reason: 'collision', support, other: m };
 
 			}
 
-			if ( others.includes( support ) && ! canStack( box, support ) ) {
+			if ( placed.includes( support ) && ! canStack( box, support ) ) {
 
 				return { valid: false, y, reason: 'rule', support };
 
@@ -491,196 +418,274 @@
 
 		}
 
-		const raycaster = new THREE.Raycaster();
-		const pointer = new THREE.Vector2();
-		const HOVER = 0.05;
-		const VR_TOLERANCE = 0.15;
+		function reasonText( box, ev, onBox ) {
 
-		let drag = null;
-
-		const pickables = () => ( candidate ? [ candidate, ...placed ] : placed );
-
-		function press( hit, source ) {
-
-			const box = hit.object;
-
-			if ( box === candidate ) {
-
-				confirmCandidate();
-				return;
-
-			}
-
-			if ( hasBoxOnTop( box ) ) {
-
-				setStatus( 'Essa caixa tem outra por cima. Mova a de cima primeiro.' );
-				return;
-
-			}
-
-			world.updateMatrixWorld( true );
-			const point = world.worldToLocal( hit.point.clone() );
-			drag = {
-				box, source,
-				planar: source === 'mouse' || source.userData.mode === 'screen',
-				startPos: box.position.clone(),
-				offset: box.position.clone().sub( point ),
-				plane: new THREE.Plane( new THREE.Vector3( 0, 1, 0 ), - point.y ),
-				dist: hit.distance / world.scale.x,
-				eval: null,
-				lastReason: null
-			};
-
-		}
-
-		function updateDrag( ray ) {
-
-			const { box } = drag;
 			const u = box.userData;
-			const target = new THREE.Vector3();
-
-			world.updateMatrixWorld( true );
-			ray = ray.clone().applyMatrix4( worldInverse.copy( world.matrixWorld ).invert() );
-
-			if ( drag.planar ) {
-
-				if ( ! ray.intersectPlane( drag.plane, target ) ) return;
-				target.add( drag.offset );
-
-			} else {
-
-				target.copy( ray.origin ).addScaledVector( ray.direction, drag.dist ).add( drag.offset );
-
-			}
-
-			clampToArea( target, u );
-			target.y = Math.max( target.y, u.h / 2 );
-
-			const planar = drag.planar;
-			const ev = evaluate( box, target.x, target.z, planar ? Infinity : target.y - u.h / 2 + VR_TOLERANCE );
-			drag.eval = ev;
-
-			box.position.set( target.x, planar ? ev.y + HOVER : target.y, target.z );
-
-			if ( ! ev.valid && ev.reason !== drag.lastReason ) setStatus( reasonText( box, ev ) );
-			if ( ev.valid && drag.lastReason ) setStatus( 'Posição válida. Solte para colocar a caixa.' );
-			drag.lastReason = ev.valid ? null : ev.reason;
-
-		}
-
-		function reasonText( box, ev ) {
+			const name = `caixa ${CATEGORIES[ u.category ].label} (${cm( u.w )}x${cm( u.h )}x${cm( u.d )} cm)`;
 
 			if ( ev.reason === 'rule' ) {
 
-				return `Não é possível empilhar caixa ${CATEGORIES[ box.userData.category ].label} ` +
-					`sobre caixa ${CATEGORIES[ ev.support.userData.category ].label}.`;
+				return `Não é possível empilhar ${name} sobre caixa ${CATEGORIES[ ev.support.userData.category ].label}.`;
 
 			}
-			if ( ev.reason === 'ceiling' ) return 'Não cabe: a altura excede o teto do container.';
-			return 'Posição ocupada: a caixa colide com outro objeto.';
+			if ( ev.reason === 'ceiling' ) return `Não cabe: a ${name} passa do teto do container.`;
+			return onBox
+				? `Sem espaço: a ${name} colide com outra caixa.`
+				: `Sem espaço livre no palete para a ${name}. Aponte para uma caixa para empilhar sobre ela.`;
 
 		}
 
-		function endDrag() {
+		// ------------------------------------------------------------
+		// EMPILHAR: a caixa aleatória é colocada onde a câmera aponta
+		// ------------------------------------------------------------
+		const raycaster = new THREE.Raycaster();
+		let flash = null; // { box, support, until }: destaque quando é impossível empilhar
 
-			const { box, startPos, planar } = drag;
+		function clearFlash() {
+
+			if ( ! flash ) return;
+			disposeBox( flash.box );
+			if ( flash.support && flash.support.material ) pulse( flash.support, false, 0 );
+			flash = null;
+
+		}
+
+		// destaca (contorno + brilho pulsante) um objeto
+		function pulse( mesh, on, t ) {
+
+			const k = 0.5 + 0.5 * Math.sin( t * 12 );
+			if ( mesh.userData.outline ) mesh.userData.outline.visible = on;
+			mesh.material.emissive.set( on ? 0xffffff : 0x000000 );
+			mesh.material.emissiveIntensity = on ? 0.2 + 0.6 * k : 0;
+
+		}
+
+		// procura onde a caixa fica: prefere o ponto apontado e, se estiver ocupado, o mais próximo que seja válido
+		function findSpot( box, aim, onBox ) {
+
+			const step = 0.05;
+			const region = boundsOf( onBox || platform );
+			const maxBottom = onBox ? Infinity : PLAT.height + 1e-3; // no palete: só a primeira camada
+			const clamp = THREE.MathUtils.clamp;
+
+			const cands = [ { x: clamp( aim.x, region.minX, region.maxX ), z: clamp( aim.z, region.minZ, region.maxZ ) } ];
+			for ( let x = region.minX; x <= region.maxX + 1e-6; x += step ) {
+
+				for ( let z = region.minZ; z <= region.maxZ + 1e-6; z += step ) cands.push( { x, z } );
+
+			}
+			for ( const c of cands ) c.dist = Math.hypot( c.x - aim.x, c.z - aim.z );
+			cands.sort( ( a, b ) => a.dist - b.dist );
+
+			let first = null;
+			for ( const c of cands ) {
+
+				const ev = evaluate( box, c.x, c.z, maxBottom );
+				if ( ! first ) first = { x: c.x, z: c.z, ev };
+				if ( ev.valid ) return { valid: true, x: c.x, z: c.z, ev };
+
+			}
+			return { valid: false, x: first.x, z: first.z, ev: first.ev };
+
+		}
+
+		function stackFromRay( ray ) {
+
+			if ( renderer.xr.isPresenting && xrMode === 'ar' && arPhase !== 'placed' ) {
+
+				setStatus( 'Toque numa superfície para posicionar o container primeiro.' );
+				return;
+
+			}
+
+			clearFlash();
+			world.updateMatrixWorld( true );
+			raycaster.set( ray.origin, ray.direction );
+			const hit = raycaster.intersectObjects( [ platform, ...placed ], false )[ 0 ];
+
+			if ( ! hit ) {
+
+				setStatus( 'Aponte o + para o palete (ou para uma caixa) e empilhe.' );
+				return;
+
+			}
+
+			const aim = world.worldToLocal( hit.point.clone() );
+			const onBox = hit.object === platform ? null : hit.object;
+			const box = createBox();
 			const u = box.userData;
-			const ev = evaluate( box, box.position.x, box.position.z, planar ? Infinity : box.position.y - u.h / 2 + VR_TOLERANCE );
+			const spot = findSpot( box, aim, onBox );
 
-			if ( ev.valid ) {
+			box.position.set( spot.x, spot.ev.y, spot.z );
+			world.add( box );
 
-				box.position.y = ev.y;
+			if ( spot.valid ) {
+
+				placed.push( box );
+				const where = spot.ev.support === platform ? 'no palete' : `sobre a caixa ${CATEGORIES[ spot.ev.support.userData.category ].label}`;
 				setStatus(
-					ev.support === platform ? 'Caixa colocada na plataforma.' :
-						box.position.z < HALF_L ? 'Caixa colocada no container.' : 'Caixa colocada na área de carga.'
+					`Caixa ${CATEGORIES[ u.category ].label} ${cm( u.w )}x${cm( u.h )}x${cm( u.d )} cm ` +
+					`(${( u.volume * 1000 ).toFixed( 1 )} L) empilhada ${where}. Total: ${placed.length}.`
 				);
 
 			} else {
 
-				box.position.copy( startPos );
-				setStatus( reasonText( box, ev ) + ' A caixa voltou ao lugar.' );
+				// impossível empilhar: a caixa "fantasma" e o que a impede ficam destacados por alguns segundos
+				box.material.transparent = true;
+				box.material.opacity = 0.6;
+				flash = { box, support: spot.ev.other || spot.ev.support || null, until: performance.now() + 1800 };
+				if ( flash.support === platform ) flash.support = null;
+				setStatus( reasonText( box, spot.ev, onBox ) );
 
 			}
 
-			applyHighlight( box, false, 0 );
-			drag = null;
+		}
+
+		// ray no espaço do mundo, saindo do centro da tela (onde está o "+")
+		const rayOrigin = new THREE.Vector3();
+		const rayDir = new THREE.Vector3();
+
+		function cameraRay() {
+
+			camera.updateWorldMatrix( true, false );
+			camera.getWorldPosition( rayOrigin );
+			camera.getWorldDirection( rayDir );
+			return new THREE.Ray( rayOrigin.clone(), rayDir.clone() );
 
 		}
 
-		function applyHighlight( box, on, time ) {
+		function stackAtCenter() {
 
-			const pulse = 0.5 + 0.5 * Math.sin( time * 12 );
-			box.userData.outline.visible = on;
-			box.material.emissive.set( on ? 0xffffff : box.material.color );
-			box.material.emissiveIntensity = on ? 0.2 + 0.6 * pulse : 0;
+			stackFromRay( cameraRay() );
 
 		}
 
-		function setPointer( e ) {
+		// ------------------------------------------------------------
+		// Clique/toque: apontar a câmera e clicar empilha
+		// ------------------------------------------------------------
+		let tap = null;
+		renderer.domElement.addEventListener( 'pointerdown', ( e ) => {
 
-			const rect = renderer.domElement.getBoundingClientRect();
-			pointer.x = ( ( e.clientX - rect.left ) / rect.width ) * 2 - 1;
-			pointer.y = - ( ( e.clientY - rect.top ) / rect.height ) * 2 + 1;
-			raycaster.setFromCamera( pointer, camera );
+			if ( e.button === 0 ) tap = { x: e.clientX, y: e.clientY, t: performance.now() };
+
+		} );
+		window.addEventListener( 'pointerup', ( e ) => {
+
+			const t = tap;
+			tap = null;
+			if ( ! t || renderer.xr.isPresenting || e.target !== renderer.domElement ) return;
+			if ( Math.hypot( e.clientX - t.x, e.clientY - t.y ) > 8 ) return; // foi um arraste (olhar), não um clique
+
+			if ( performance.now() - t.t > 700 ) {
+
+				if ( viewMode === 'gyro' ) { gyro.zero = gyro.alpha; gyro.yaw = 0; setStatus( 'Visão recentralizada.' ); }
+				return;
+
+			}
+			stackAtCenter();
+
+		} );
+
+		const stackButton = document.getElementById( 'btn-stack' );
+		stackButton.addEventListener( 'beforexrselect', ( e ) => e.preventDefault() ); // em AR, o toque no botão não conta como toque na cena
+		stackButton.addEventListener( 'click', stackAtCenter );
+
+		// ------------------------------------------------------------
+		// Giroscópio do celular: a câmera gira como a sua cabeça (como óculos de VR)
+		// ------------------------------------------------------------
+		const gyro = { alpha: 0, beta: 0, gamma: 0, zero: null, yaw: 0, has: false, listening: false };
+		const DEG = Math.PI / 180;
+		const gEuler = new THREE.Euler();
+		const gQ1 = new THREE.Quaternion( - Math.sqrt( 0.5 ), 0, 0, Math.sqrt( 0.5 ) ); // câmera olha para o fundo do aparelho
+		const gQ0 = new THREE.Quaternion();
+		const ZEE = new THREE.Vector3( 0, 0, 1 );
+
+		function onOrientation( e ) {
+
+			if ( e.alpha === null || e.beta === null || e.gamma === null ) return; // desktop sem sensor
+			gyro.alpha = e.alpha;
+			gyro.beta = e.beta;
+			gyro.gamma = e.gamma;
+			if ( gyro.zero === null ) gyro.zero = e.alpha; // a direção inicial vira "para o palete"
+
+			if ( ! gyro.has ) {
+
+				gyro.has = true;
+				if ( IS_PHONE ) setViewMode( 'gyro' );
+
+			}
 
 		}
 
-		function onPointerDown( e ) {
+		function listenGyro() {
 
-			if ( e.button !== 0 || renderer.xr.isPresenting || drag ) return;
-
-			setPointer( e );
-			const hits = raycaster.intersectObjects( pickables(), false );
-			if ( ! hits.length ) return;
-
-			e.stopImmediatePropagation();
-			press( hits[ 0 ], 'mouse' );
-			if ( drag ) renderer.domElement.setPointerCapture( e.pointerId );
+			if ( gyro.listening ) return;
+			gyro.listening = true;
+			window.addEventListener( 'deviceorientation', onOrientation );
 
 		}
 
-		function onPointerMove( e ) {
+		// iOS exige permissão (dentro de um toque); Android já libera direto
+		function askGyro() {
 
-			if ( ! drag || drag.source !== 'mouse' ) return;
-			setPointer( e );
-			updateDrag( raycaster.ray );
+			if ( gyro.listening || typeof DeviceOrientationEvent === 'undefined' ) return;
+			if ( typeof DeviceOrientationEvent.requestPermission === 'function' ) {
+
+				DeviceOrientationEvent.requestPermission().then( ( r ) => { if ( r === 'granted' ) listenGyro(); } ).catch( () => {} );
+
+			} else {
+
+				listenGyro();
+
+			}
 
 		}
 
-		function onPointerUp() {
+		window.addEventListener( 'click', askGyro );
+		if ( typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission !== 'function' ) listenGyro();
 
-			if ( drag && drag.source === 'mouse' ) endDrag();
+		function applyGyro() {
+
+			const orient = ( ( screen.orientation && screen.orientation.angle ) || window.orientation || 0 ) * DEG;
+			gEuler.set( gyro.beta * DEG, ( gyro.alpha - gyro.zero ) * DEG + gyro.yaw, - gyro.gamma * DEG, 'YXZ' );
+			camera.quaternion.setFromEuler( gEuler );
+			camera.quaternion.multiply( gQ1 );
+			camera.quaternion.multiply( gQ0.setFromAxisAngle( ZEE, - orient ) );
 
 		}
 
+		// ------------------------------------------------------------
+		// Controles VR / toque dentro de sessão XR
+		// ------------------------------------------------------------
 		function controllerRay( controller ) {
 
 			controller.updateWorldMatrix( true, false );
 			const origin = new THREE.Vector3().setFromMatrixPosition( controller.matrixWorld );
 			const direction = new THREE.Vector3( 0, 0, - 1 ).transformDirection( controller.matrixWorld );
 			raycaster.set( origin, direction );
-			return raycaster.ray;
+			return raycaster.ray.clone();
 
 		}
 
+		// controle com posição própria (mão): aponta com ele. Qualquer outro (toque, olhar): aponta com a cabeça/câmera.
+		function aimRay( controller ) {
+
+			return controller && controller.userData.mode === 'tracked-pointer' ? controllerRay( controller ) : cameraRay();
+
+		}
+
+		// Os eventos de seleção entram numa fila e são tratados no início do próximo quadro, quando a pose já está atualizada.
 		const pendingSelect = [];
-		const onSelectStart = ( event ) => pendingSelect.push( { type: 'start', controller: event.target } );
-		const onSelectEnd = ( event ) => pendingSelect.push( { type: 'end', controller: event.target } );
+		let activeController = null;
 
 		function processSelects() {
 
 			while ( pendingSelect.length ) {
 
-				const { type, controller } = pendingSelect.shift();
-				if ( type === 'start' ) activeController = controller;
+				const controller = pendingSelect.shift();
+				activeController = controller; // a mira "+" passa para o controle que acabou de ser usado
 
-				if ( type === 'end' ) {
-
-					if ( drag && drag.source === controller ) endDrag();
-					continue;
-
-				}
-
+				// AR: o primeiro toque define onde o container fica
 				if ( xrMode === 'ar' && arPhase === 'placing' ) {
 
 					if ( arHasHit ) lockPlacement();
@@ -688,10 +693,7 @@
 
 				}
 
-				if ( drag ) continue;
-				controllerRay( controller );
-				const hits = raycaster.intersectObjects( pickables(), false );
-				if ( hits.length ) press( hits[ 0 ], controller );
+				stackFromRay( aimRay( controller ) );
 
 			}
 
@@ -699,6 +701,7 @@
 
 		const controllers = [];
 
+		// mira em forma de "+" (branca com contorno escuro), sempre voltada para o usuário
 		function makeReticle() {
 
 			const group = new THREE.Group();
@@ -719,81 +722,79 @@
 
 		}
 
-		let activeController = null;
+		const reticle = makeReticle(); // só UMA mira "+": a do último controle usado, ou a da cabeça (olhar)
 
 		function pickActiveController() {
 
-			const usable = controllers.filter( ( c ) => c.userData.connected && c.userData.mode !== 'screen' );
+			const usable = controllers.filter( ( c ) => c.userData.connected && c.userData.mode === 'tracked-pointer' );
 			if ( activeController && usable.includes( activeController ) ) return activeController;
 			return usable.find( ( c ) => c.userData.handedness === 'right' ) || usable[ 0 ] || null;
 
 		}
 
-		function updateReticles() {
+		function updateReticle() {
 
-			const active = pickActiveController();
+			if ( ! renderer.xr.isPresenting || xrMode !== 'vr' ) {
 
-			for ( const c of controllers ) {
-
-				const reticle = c.userData.reticle;
-				if ( c !== active || ! renderer.xr.isPresenting || xrMode !== 'vr' ) {
-
-					reticle.visible = false;
-					continue;
-
-				}
-
-				controllerRay( c );
-				const hit = raycaster.intersectObjects( [ ...pickables(), ...aimSurfaces ], false )
-					.find( ( h ) => ! ( h.object === container.shell && ( h.face.materialIndex === 3 || h.face.materialIndex === 4 ) ) );
-				if ( ! hit ) {
-
-					reticle.visible = false;
-					continue;
-
-				}
-
-				reticle.visible = true;
-				reticle.position.copy( hit.point );
-				reticle.scale.setScalar( Math.max( 0.03, hit.distance * 0.035 ) );
-				camera.getWorldQuaternion( reticle.quaternion );
+				reticle.visible = false;
+				return;
 
 			}
+
+			const ctrl = pickActiveController();
+			const ray = ctrl ? controllerRay( ctrl ) : cameraRay();
+			raycaster.set( ray.origin, ray.direction );
+
+			// ignora as faces invisíveis do container (piso da casca e abertura)
+			const hit = raycaster.intersectObjects( [ ...placed, ...aimSurfaces ], false )
+				.find( ( h ) => ! ( h.object === container.shell && ( h.face.materialIndex === 3 || h.face.materialIndex === 4 ) ) );
+			if ( ! hit ) {
+
+				reticle.visible = false;
+				return;
+
+			}
+
+			reticle.visible = true;
+			reticle.position.copy( hit.point );
+			reticle.scale.setScalar( Math.max( 0.03, hit.distance * 0.03 ) );
+			camera.getWorldQuaternion( reticle.quaternion );
 
 		}
 
 		for ( let i = 0; i < 2; i ++ ) {
 
 			const controller = renderer.xr.getController( i );
-			controller.userData.reticle = makeReticle();
 			controller.userData.connected = false;
 			controller.addEventListener( 'connected', ( e ) => {
 
 				controller.userData.connected = true;
-				controller.userData.mode = e.data && e.data.targetRayMode;
+				controller.userData.mode = e.data && e.data.targetRayMode; // 'tracked-pointer' (mão), 'gaze' ou 'screen' (toque)
 				controller.userData.handedness = e.data && e.data.handedness;
 
 			} );
 			controller.addEventListener( 'disconnected', () => { controller.userData.connected = false; } );
+			controller.addEventListener( 'selectstart', () => pendingSelect.push( controller ) );  // gatilho / toque
+			controller.addEventListener( 'squeezestart', () => pendingSelect.push( controller ) ); // grip
 			controllers.push( controller );
-			controller.addEventListener( 'selectstart', onSelectStart );
-			controller.addEventListener( 'selectend', onSelectEnd );
-			controller.addEventListener( 'squeezestart', () => { activeController = controller; generateBox(); } );
-			player.add( controller );
+			player.add( controller ); // filhos do "jogador" para acompanharem sua posição
 
 		}
 
-		let xrMode = null;
-		let arPhase = 'placing';
-		let arScale = 0.25;
-		const AR_SCALES = [ 0.1, 0.15, 0.2, 0.25, 0.35, 0.5, 1 ];
-		const arAnchor = new THREE.Vector3();
+		// ------------------------------------------------------------
+		// Sessões XR: VR (headset / emulador / celular no óculos) e AR opcional (?ar=1)
+		// ------------------------------------------------------------
+		let xrMode = null;          // 'vr' | 'ar'
+		let arPhase = 'placing';    // 'placing' = escolhendo onde pôr o container | 'placed' = posicionado
+		const arScale = 0.25;       // container reduzido a 1:4 (12 m de container não cabem numa sala)
+		const arAnchor = new THREE.Vector3(); // ponto do chão/mesa onde fica o palete
 		const camPos = new THREE.Vector3();
 		let arYaw = 0;
 		let arHasHit = false;
 		let hitTestSource = null;
 		let hitTestRequested = false;
 
+		// anel que mostra a superfície detectada
 		const arReticle = new THREE.Mesh(
 			new THREE.RingGeometry( 0.07, 0.1, 32 ).rotateX( - Math.PI / 2 ),
 			new THREE.MeshBasicMaterial( { color: 0xffffff } )
@@ -802,6 +803,8 @@
 		arReticle.visible = false;
 		scene.add( arReticle );
 
+		// posiciona o mundo de modo que a plataforma fique exatamente no ponto tocado
+		// e a abertura do container fique voltada para o usuário
 		function applyWorldTransform() {
 
 			world.scale.setScalar( arScale );
@@ -818,10 +821,11 @@
 
 			arPhase = 'placed';
 			arReticle.visible = false;
-			setStatus( 'Container posicionado. Toque em "Gerar caixa".' );
+			setStatus( 'Container posicionado. Aponte o + para a plataforma e toque em EMPILHAR.' );
 
 		}
 
+		// hit testing: raio que sai do centro da tela e encontra superfícies reais (chão, mesa)
 		function updateHitTest( frame ) {
 
 			const session = renderer.xr.getSession();
@@ -854,9 +858,9 @@
 
 			arAnchor.setFromMatrixPosition( arReticle.matrix );
 			camera.getWorldPosition( camPos );
-			arYaw = Math.atan2( camPos.x - arAnchor.x, camPos.z - arAnchor.z );
+			arYaw = Math.atan2( camPos.x - arAnchor.x, camPos.z - arAnchor.z ); // +z do container aponta para o usuário
 			applyWorldTransform();
-			world.visible = true;
+			world.visible = true; // pré-visualização: o container acompanha o ponto detectado até o toque
 
 		}
 
@@ -867,11 +871,12 @@
 			savedView.position.copy( camera.position );
 			savedView.quaternion.copy( camera.quaternion );
 			controls.enabled = false;
+			document.getElementById( 'xr-buttons' ).style.display = 'none';
 
 			if ( xrMode === 'ar' ) {
 
 				document.body.classList.add( 'ar' );
-				scene.background = null;
+				scene.background = null; // transparente: aparece a câmera do celular
 				container.ground.visible = false;
 				container.apron.visible = false;
 				arPhase = 'placing';
@@ -883,8 +888,12 @@
 
 			} else {
 
-				player.position.set( START.x, 0, START.z );
+				// VR: operador dentro do container, a 30 cm do palete, olhando para ele (-z).
+				// No celular o espaço de referência é 'local' (sem chão): a altura dos olhos vem do próprio jogador.
+				document.body.classList.add( 'vr' );
+				player.position.set( START.x, IS_PHONE ? EYE : 0, START.z );
 				player.quaternion.identity();
+				setStatus( 'Aponte o + para o palete e toque/clique (gatilho) para EMPILHAR.' );
 
 			}
 
@@ -892,10 +901,12 @@
 
 		renderer.xr.addEventListener( 'sessionend', () => {
 
-			if ( drag ) endDrag();
+			clearFlash();
 			pendingSelect.length = 0;
+			document.getElementById( 'xr-buttons' ).style.display = '';
 
-			document.body.classList.remove( 'ar' );
+			// volta ao cenário normal
+			document.body.classList.remove( 'ar', 'vr' );
 			scene.background = SKY;
 			container.ground.visible = true;
 			container.apron.visible = true;
@@ -912,8 +923,8 @@
 			player.quaternion.identity();
 			camera.position.copy( savedView.position );
 			camera.quaternion.copy( savedView.quaternion );
-			controls.enabled = true;
-			controls.update();
+			controls.enabled = viewMode !== 'gyro';
+			if ( controls.enabled ) controls.update();
 
 		} );
 
@@ -932,8 +943,15 @@
 						domOverlay: { root: document.getElementById( 'overlay' ) }
 					} );
 
+				} else if ( IS_PHONE ) {
+
+					// celular dentro de um óculos (tipo Cardboard): só o espaço 'local' é garantido
+					renderer.xr.setReferenceSpaceType( 'local' );
+					session = await navigator.xr.requestSession( 'immersive-vr' );
+
 				} else {
 
+					// 'local-floor': y = 0 é o chão e a altura da cabeça vem do headset (ou do emulador)
 					renderer.xr.setReferenceSpaceType( 'local-floor' );
 					session = await navigator.xr.requestSession( 'immersive-vr', { optionalFeatures: [ 'local-floor', 'bounded-floor' ] } );
 
@@ -950,21 +968,15 @@
 
 		}
 
+		// entrada em VR (só aparece se o aparelho suportar). O AR só é oferecido com ?ar=1, pois exige ARCore + hit-test.
 		async function setupXRButtons() {
 
 			const box = document.getElementById( 'xr-buttons' );
-
-			if ( ! navigator.xr ) {
-
-				box.textContent = window.isSecureContext
-					? 'WebXR indisponível neste navegador. Modo desktop ativo.'
-					: 'WebXR exige HTTPS. Abra pelo link do GitHub Pages (ou localhost).';
-				return;
-
-			}
+			if ( ! navigator.xr ) return;
 
 			const supported = ( type ) => navigator.xr.isSessionSupported( type ).catch( () => false );
-			const [ ar, vr ] = await Promise.all( [ supported( 'immersive-ar' ), supported( 'immersive-vr' ) ] );
+			const wantAR = new URLSearchParams( location.search ).has( 'ar' );
+			const [ ar, vr ] = await Promise.all( [ wantAR ? supported( 'immersive-ar' ) : false, supported( 'immersive-vr' ) ] );
 
 			const add = ( label, mode ) => {
 
@@ -974,42 +986,16 @@
 				box.appendChild( button );
 
 			};
-			if ( ar ) add( 'INICIAR AR (celular)', 'ar' );
-			if ( vr ) add( 'ENTRAR EM VR', 'vr' );
-			if ( ! ar && ! vr ) box.textContent = 'Este aparelho não oferece AR nem VR. Modo desktop ativo (celular: use Chrome no Android).';
+			if ( ar ) add( 'AR', 'ar' );
+			if ( vr ) add( IS_PHONE ? 'Modo óculos VR' : 'Entrar em VR', 'vr' );
 
 		}
 
 		setupXRButtons();
 
-		document.getElementById( 'bar' ).addEventListener( 'beforexrselect', ( e ) => e.preventDefault() );
-		document.getElementById( 'btn-generate' ).addEventListener( 'click', generateBox );
-		document.getElementById( 'btn-reposition' ).addEventListener( 'click', () => {
-
-			arPhase = 'placing';
-			setStatus( 'Aponte para o chão ou uma mesa e toque para reposicionar o container.' );
-
-		} );
-
-		function changeScale( step ) {
-
-			let i = AR_SCALES.reduce( ( best, v, idx ) => ( Math.abs( v - arScale ) < Math.abs( AR_SCALES[ best ] - arScale ) ? idx : best ), 0 );
-			i = THREE.MathUtils.clamp( i + step, 0, AR_SCALES.length - 1 );
-			arScale = AR_SCALES[ i ];
-			applyWorldTransform();
-			setStatus( `Escala 1:${Math.round( 1 / arScale * 10 ) / 10}` );
-
-		}
-
-		document.getElementById( 'btn-scale-down' ).addEventListener( 'click', () => changeScale( - 1 ) );
-		document.getElementById( 'btn-scale-up' ).addEventListener( 'click', () => changeScale( 1 ) );
-		document.getElementById( 'btn-exit' ).addEventListener( 'click', () => {
-
-			const session = renderer.xr.getSession();
-			if ( session ) session.end();
-
-		} );
-
+		// ------------------------------------------------------------
+		// Andar dentro do container: desktop (WASD) e VR (analógicos)
+		// ------------------------------------------------------------
 		const WALK_RADIUS = 0.22;
 		const UP = new THREE.Vector3( 0, 1, 0 );
 		const fwd = new THREE.Vector3();
@@ -1019,6 +1005,7 @@
 		let snapLocked = false;
 		let lastTime = 0;
 
+		// pode ficar de pé em (x, z)? Paredes do container, limites da área de carga e plataforma bloqueiam.
 		function walkable( x, z ) {
 
 			const r = WALK_RADIUS;
@@ -1036,6 +1023,7 @@
 
 		}
 
+		// aplica o deslocamento; se bater em algo, desliza ao longo do obstáculo
 		function slide( x, z, dx, dz ) {
 
 			if ( walkable( x + dx, z + dz ) ) return { x: x + dx, z: z + dz };
@@ -1045,6 +1033,7 @@
 
 		}
 
+		// direções horizontais "frente" e "direita" de onde a câmera olha
 		function planarBasis() {
 
 			camera.getWorldDirection( fwd );
@@ -1073,13 +1062,14 @@
 
 			const p = camera.position;
 			const m = slide( p.x, p.z, dx, dz );
-			controls.target.x += m.x - p.x;
+			controls.target.x += m.x - p.x; // câmera e alvo andam juntos: só o corpo se move
 			controls.target.z += m.z - p.z;
 			p.x = m.x;
 			p.z = m.z;
 
 		}
 
+		// gira o jogador em torno da própria cabeça (giro por passos, evita enjoo)
 		function snapTurn( angle ) {
 
 			camera.getWorldPosition( head );
@@ -1099,13 +1089,13 @@
 
 				const gp = source.gamepad;
 				if ( ! gp || gp.axes.length < 4 ) continue;
-				const ax = gp.axes[ 2 ], ay = gp.axes[ 3 ];
+				const ax = gp.axes[ 2 ], ay = gp.axes[ 3 ]; // analógico (mapeamento xr-standard)
 
 				if ( source.handedness === 'right' ) {
 
 					if ( Math.abs( ax ) > 0.7 && ! snapLocked ) {
 
-						snapTurn( - Math.sign( ax ) * Math.PI / 6 );
+						snapTurn( - Math.sign( ax ) * Math.PI / 6 ); // 30° por toque
 						snapLocked = true;
 
 					} else if ( Math.abs( ax ) < 0.3 ) {
@@ -1131,24 +1121,16 @@
 
 		}
 
+		// 'walk': primeira pessoa dentro do container, olhando para o palete (arraste o mouse para olhar).
+		// 'gyro': celular, a câmera segue o giroscópio. 'overview': vista externa.
 		function setViewMode( mode ) {
 
 			viewMode = mode;
+			const eye = new THREE.Vector3( START.x, EYE, START.z );
 
-			if ( mode === 'walk' ) {
+			if ( mode === 'overview' ) {
 
-				controls.enableZoom = false;
-				controls.enablePan = false;
-				controls.rotateSpeed = - 0.35;
-				controls.minDistance = 0.01;
-				controls.maxDistance = 0.01;
-				controls.minPolarAngle = 0.05 * Math.PI;
-				controls.maxPolarAngle = 0.95 * Math.PI;
-				camera.position.set( START.x, CONFIG.viewer.eyeHeight, START.z );
-				controls.target.set( START.x, CONFIG.viewer.eyeHeight, START.z - 0.01 );
-
-			} else {
-
+				controls.enabled = true;
 				controls.enableZoom = true;
 				controls.enablePan = true;
 				controls.rotateSpeed = 1;
@@ -1158,15 +1140,40 @@
 				controls.maxPolarAngle = Math.PI / 2 - 0.02;
 				camera.position.set( 8, 5.5, HALF_L + 9 );
 				controls.target.set( 0, 1.0, 2 );
+				controls.update();
+				return;
 
 			}
 
+			camera.position.copy( eye );
+
+			if ( mode === 'gyro' ) {
+
+				controls.enabled = false; // quem gira a câmera é o sensor
+				return;
+
+			}
+
+			controls.enabled = true;
+			controls.enableZoom = false;
+			controls.enablePan = false;
+			controls.rotateSpeed = - 0.35; // negativo: arrastar gira a cabeça, não o mundo
+			controls.minDistance = 0.01;
+			controls.maxDistance = 0.01;
+			controls.minPolarAngle = 0.05 * Math.PI;
+			controls.maxPolarAngle = 0.95 * Math.PI;
+			// começa olhando para o palete
+			const look = new THREE.Vector3( 0, PLAT.height, PLATFORM_Z ).sub( eye ).normalize().multiplyScalar( 0.01 );
+			controls.target.copy( eye ).add( look );
 			controls.update();
 
 		}
 
 		setViewMode( 'walk' );
 
+		// ------------------------------------------------------------
+		// Resize e loop (setAnimationLoop funciona com WebXR)
+		// ------------------------------------------------------------
 		window.addEventListener( 'resize', () => {
 
 			camera.aspect = window.innerWidth / window.innerHeight;
@@ -1182,8 +1189,9 @@
 			lastTime = time;
 
 			processSelects();
+			const presenting = renderer.xr.isPresenting;
 
-			if ( renderer.xr.isPresenting ) {
+			if ( presenting ) {
 
 				if ( xrMode === 'vr' ) walkXR( dt );
 				else if ( xrMode === 'ar' && frame ) updateHitTest( frame );
@@ -1191,22 +1199,29 @@
 			} else {
 
 				walkDesktop( dt );
+				if ( viewMode === 'gyro' && gyro.has ) applyGyro();
+				else if ( controls.enabled ) controls.update();
 
 			}
 
-			if ( drag && drag.source !== 'mouse' ) updateDrag( controllerRay( drag.source ) );
-			updateReticles();
+			updateReticle();
 
-			if ( candidate ) {
+			// destaque quando é impossível empilhar: caixa fantasma + o que impede, pulsando
+			if ( flash ) {
 
-				candidate.material.emissive.set( candidate.material.color );
-				candidate.material.emissiveIntensity = 0.15 + 0.25 * ( 0.5 + 0.5 * Math.sin( t * 4 ) );
+				if ( performance.now() > flash.until ) {
+
+					clearFlash();
+
+				} else {
+
+					pulse( flash.box, true, t );
+					if ( flash.support && flash.support.material ) pulse( flash.support, true, t );
+
+				}
 
 			}
 
-			if ( drag ) applyHighlight( drag.box, !! drag.eval && ! drag.eval.valid, t );
-
-			controls.update();
 			renderer.render( scene, camera );
 
 		} );
